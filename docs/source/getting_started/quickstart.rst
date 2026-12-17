@@ -21,6 +21,7 @@ We provide small example motion files for testing with robot models:
 * ``data/motion_for_trackers/g1_random_subset_tiny.pt`` - Small subset of retargeted AMASS for G1
 * ``data/motion_for_trackers/g1_bones_seed_mini.pt`` - Small subset of BONES-SEED retargeted motions for G1
 * ``data/motion_for_trackers/soma23_bones_seed_mini.pt`` - Small subset of BONES-SEED motions for SOMA 23-body humanoid
+* ``data/motion_for_trackers/anatomic_soma_bones_seed_mini.pt`` - Ten BONES-SEED clips retargeted to the anatomical SOMA humanoid
 * ``data/motion_for_trackers/crouch_soma23.pt`` - Small SOMA crouch dataset for GPC and PEFT examples
 * ``data/motion_for_trackers/h1_2_random_subset_tiny.pt`` - Small subset of retargeted AMASS for H1-2
 
@@ -34,13 +35,13 @@ if your local GPU memory is not enough to load the entire motion lib of AMASS.
 
    # Run G1 on BONES-SEED motions
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/last.ckpt \
+       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/inference_last.ckpt \
        --motion-file data/motion_for_trackers/g1_bones_seed_mini.pt \
        --simulator isaaclab
 
    # Headless validation on a server or VM
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/last.ckpt \
+       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/inference_last.ckpt \
        --motion-file data/motion_for_trackers/g1_bones_seed_mini.pt \
        --simulator isaaclab \
        --num-envs 100 \
@@ -49,25 +50,39 @@ if your local GPU memory is not enough to load the entire motion lib of AMASS.
 
    # Run SOMA 23-body humanoid on BONES-SEED motions
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/soma-bones/last.ckpt \
+       --checkpoint data/pretrained_models/motion_tracker/soma-bones/inference_last_lab.ckpt \
        --motion-file data/motion_for_trackers/soma23_bones_seed_mini.pt \
        --simulator isaaclab
 
-   # Run SMPL on flat terrain (requires AMASS MotionLib, see amass_preparation)
+   # Run the SOMA BONES-SEED FSQ tracker used by GPC
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/smpl/last.ckpt \
-       --motion-file path/to/your/amass_motionlib.pt \
+       --checkpoint data/pretrained_models/motion_tracker/soma_bones_fsq/inference_last.ckpt \
+       --motion-file data/motion_for_trackers/soma23_bones_seed_mini.pt \
        --simulator isaaclab
 
-   # Run SMPL on complex terrain
+   # Run the anatomical SOMA BONES-SEED FSQ tracker (IsaacLab or MuJoCo)
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/smpl-terrains/last.ckpt \
-       --motion-file path/to/your/amass_motionlib.pt \
-       --simulator isaaclab
+       --checkpoint data/pretrained_models/motion_tracker/anatomic_soma_bones_fsq/inference_last.ckpt \
+       --motion-file data/motion_for_trackers/anatomic_soma_bones_seed_mini.pt \
+       --simulator mujoco --num-envs 1
+
+   # Run the SOMA GPC prior with its SOMA BONES-SEED FSQ decoder
+   python protomotions/inference_agent.py \
+       --checkpoint data/pretrained_models/gpc_prior/soma_bones/inference_last.ckpt \
+       --motion-file data/motion_for_trackers/crouch_soma23.pt \
+       --simulator isaaclab \
+       --num-envs 1
+
+   # Run the anatomical SOMA GPC prior with its anatomical FSQ decoder
+   python protomotions/inference_agent.py \
+       --checkpoint data/pretrained_models/gpc_prior/anatomic_soma_bones/inference_last.ckpt \
+       --motion-file data/motion_for_trackers/anatomic_soma_bones_seed_mini.pt \
+       --simulator isaaclab \
+       --num-envs 1
 
    # Test the domain-randomized G1 tracker in MuJoCo
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/last.ckpt \
+       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/inference_last.ckpt \
        --motion-file data/motion_for_trackers/g1_bones_seed_mini.pt \
        --simulator mujoco \
        --num-envs 1
@@ -89,21 +104,26 @@ Train Your First Agent
 Motion Imitation Training With DeepMimic
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Train a motion imitation agent using an MLP policy:
+Train a motion imitation agent using an MLP policy. The command below uses one
+of the shipped G1 motion files, so it runs from a fresh checkout:
 
 .. code-block:: bash
 
    python protomotions/train_agent.py \
-       --robot-name smpl \
+       --robot-name g1 \
        --simulator isaaclab \
        --experiment-path examples/experiments/mimic/mlp.py \
-       --experiment-name smpl_mimic_example \
-       --motion-file path/to/your/motion_lib.pt \
+       --experiment-name g1_mimic_example \
+       --motion-file data/motion_for_trackers/g1_random_subset_tiny.pt \
        --num-envs 4096 \
        --batch-size 16384 \
        --ngpu 1
 
-For motion data preparation, see :doc:`amass_preparation`.
+The motion file must be one made for the robot you train. Each file in
+``data/motion_for_trackers/`` is for a single robot, and the environment refuses
+a file whose body and degree-of-freedom counts differ from the robot's. To build
+a motion library of your own, for example AMASS motions for the SMPL humanoid,
+see :doc:`amass_preparation`.
 
 Selecting Simulator and Robot
 -----------------------------
@@ -115,8 +135,7 @@ Use the ``--simulator`` argument:
 
 * ``isaacgym`` - NVIDIA IsaacGym legacy GPU backend
 * ``isaaclab`` - NVIDIA IsaacLab/IsaacSim (recommended for training)
-* ``newton`` - NVIDIA Newton (built on MuJoCo Warp, currently beta)
-* ``genesis`` - Genesis simulator
+* ``newton`` - NVIDIA Newton 1.0.0 (built on MuJoCo Warp)
 * ``mujoco`` - MuJoCo CPU-only (single env, for quick testing/debugging)
 
 Robot Selection
@@ -142,8 +161,6 @@ Use the ``--robot-name`` argument:
      - AMP humanoid
    * - ``soma23``
      - SOMA 23-body humanoid (digital human)
-   * - ``rigv1``
-     - Custom rigged character
 
 See :doc:`../tutorials/workflows/custom_robot` for adding your own robot.
 
@@ -159,10 +176,7 @@ Results are saved to:
 
    results/<experiment_name>/
    ├── config.yaml                      # CLI arguments and wandb ID
-   ├── resolved_configs.pt              # Full config objects (for exact reproducibility)
-   ├── resolved_configs.yaml            # Human-readable configs
-   ├── resolved_configs_inference.pt    # Inference-time configs (largely same as training configs)
-   ├── resolved_configs_inference.yaml  # Human-readable inference configs
+   ├── resolved_configs.json            # The config bundle (tagged JSON) - source of truth
    ├── experiment_config.py             # Copy of experiment file
    ├── last.ckpt                        # Latest model checkpoint
    ├── score_based.ckpt                 # Best-performing checkpoint (by eval score)
@@ -177,10 +191,13 @@ Results are saved to:
 
 .. warning::
 
-   **Do NOT modify resolved_configs.yaml files.** They are for human readability 
-   only—the source of truth is the ``.pt`` file. For config changes, use 
-   ``--overrides`` (small changes) or ``--create-config-only`` and copy the new 
-   ``.pt`` to your checkpoint directory (large changes). See :doc:`/user_guide/configuration`.
+   **Do NOT hand-edit resolved_configs.json.** It is the source of truth: a
+   plain-text tagged JSON tree rebuilt through the real constructors on load, so
+   a hand-edited bundle fails naming the field, the class and the file. For
+   config changes, use ``--overrides`` (small changes) or ``--create-config-only``,
+   which writes both ``resolved_configs.json`` and ``experiment_config.py``; copy
+   both to your checkpoint directory (large changes), or inference runs the old
+   recipe's hook against the new configs. See :doc:`/user_guide/configuration`.
 
 Training Configuration
 ----------------------
@@ -190,11 +207,11 @@ Common configuration options:
 .. code-block:: bash
 
    python protomotions/train_agent.py \
-       --robot-name smpl \
+       --robot-name g1 \
        --simulator isaaclab \
        --experiment-path examples/experiments/mimic/mlp.py \
        --experiment-name my_experiment \
-       --motion-file path/to/motions.pt \
+       --motion-file data/motion_for_trackers/g1_random_subset_tiny.pt \
        --num-envs 4096 \
        --batch-size 16384 \
        --ngpu 1 \
@@ -213,9 +230,26 @@ Use ``--overrides`` to modify config values at runtime:
 
 Supported config types: ``env``, ``simulator``, ``robot``, ``agent``, ``terrain``, ``motion_lib``, ``scene_lib``
 
-Supported value types: ``int``, ``float``, ``bool``, ``str``, ``None``
+**Values:** the right-hand side is read as a Python literal and then checked
+against the type the target field declares. Scalars (``int``, ``float``,
+``bool``, ``str``), ``None``, and list or tuple literals are accepted, and a
+dict literal fills a field whose type is a dataclass. Text that is not a valid
+literal is kept as a string. A value of the wrong type, or a field name the
+config does not declare, is refused while the configs are assembled, before any
+simulator or environment is created, with an error that names the field.
 
-**Limitations:** Overrides only support simple scalar values. Complex types like lists, nested objects, or dataclass instances cannot be overridden via CLI. For such changes, create a new experiment file - this is also good practice for managing and tracking different experiment configurations.
+.. code-block:: bash
+
+   --overrides "env.max_episode_length=500" \
+       'robot.contact_bodies=["left_ankle_roll_link","right_ankle_roll_link"]'
+
+Write a list of robot bodies with the robot's own body names, as in this G1
+example.
+
+**Limitations:** an override sets one field at a time. A change that touches
+several components at once, such as a new reward term or a different
+observation set, belongs in a new experiment file. That is also good practice
+for managing and tracking different experiment configurations.
 
 See :doc:`../user_guide/configuration` for more details on the configuration system.
 
@@ -234,15 +268,21 @@ Then enable experiment tracking:
 
    python protomotions/train_agent.py \
        ... \
-       --use-wandb
+       --use-wandb \
+       --wandb-project my_project
+
+The default W&B project is ``physical_animation``.
 
 Key metrics to monitor:
 
-* ``Eval/gt_err`` - Position tracking error (unbiased, evaluates all motions equally)
-* ``Eval/success_rate`` - Motion completion rate (unbiased)
-* ``Train/episode_reward`` - Training reward (may fluctuate due to prioritized sampling)
-* ``Train/clip_frac`` - Keep under ~0.3 for stable training (lower lr if consistently higher)
-* ``Train/actor_grad_norm`` / ``Train/critic_grad_norm`` - Watch for gradient explosions
+* ``eval/gt_error/mean`` - Mean position tracking error in the mimic MLP recipe.
+  Metric names come from the experiment's evaluator config.
+* ``eval/success_rate`` - Fraction of evaluated trials passing the configured
+  failure rules, not necessarily the fraction of motions completed without falling.
+* ``info/episode_reward`` - Training reward (affected by prioritized sampling).
+* ``actor/clip_frac`` - Fraction of samples whose PPO probability ratio is clipped.
+* ``actor/grad_norm_before_clip`` / ``critic/grad_norm_before_clip`` - Gradient
+  magnitudes before clipping.
 
 .. tip::
 
@@ -259,29 +299,18 @@ Evaluate a trained agent:
 
    # Evaluate G1 pretrained model
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/last.ckpt \
+       --checkpoint data/pretrained_models/motion_tracker/g1-bones-deploy/inference_last.ckpt \
        --motion-file data/motion_for_trackers/g1_bones_seed_mini.pt \
        --simulator isaaclab
 
    # Evaluate SOMA pretrained model
    python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/soma-bones/last.ckpt \
+       --checkpoint data/pretrained_models/motion_tracker/soma-bones/inference_last_lab.ckpt \
        --motion-file data/motion_for_trackers/soma23_bones_seed_mini.pt \
        --simulator isaaclab
 
-   # Evaluate SMPL pretrained model (flat terrain)
-   python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/smpl/last.ckpt \
-       --motion-file path/to/your/amass_motionlib.pt \
-       --simulator isaaclab
-
-   # Evaluate SMPL pretrained model (complex terrain)
-   python protomotions/inference_agent.py \
-       --checkpoint data/pretrained_models/motion_tracker/smpl-terrains/last.ckpt \
-       --motion-file path/to/your/amass_motionlib.pt \
-       --simulator isaaclab
-
-   # Or evaluate your own trained model
+   # Or evaluate your own trained model. Pass a motion file made for the robot
+   # you trained, or omit --motion-file to reuse the training motion file.
    python protomotions/inference_agent.py \
        --checkpoint results/my_experiment/last.ckpt \
        --motion-file data/motion_for_trackers/g1_random_subset_tiny.pt \

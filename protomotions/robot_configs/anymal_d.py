@@ -28,10 +28,9 @@ from protomotions.simulator.isaaclab.config import (
     IsaacLabSimParams,
     IsaacLabPhysXParams,
 )
-from protomotions.simulator.genesis.config import GenesisSimParams
 from protomotions.simulator.newton.config import NewtonSimParams
 from protomotions.components.pose_lib import ControlInfo
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 # ANYdrive 3.0 specs (from IsaacLab ANYDRIVE_3_SIMPLE_ACTUATOR_CFG and the
@@ -57,6 +56,8 @@ DEFAULT_JOINT_POS = {
 
 @dataclass
 class AnymalDRobotConfig(RobotConfig):
+    semantic_forward_axis_xy: Tuple[float, float] = (1.0, 0.0)
+
     # NO disc_bodies_subset -- the discriminator sees ALL 17 bodies, like
     # Atlas. The subset (base + 4 shanks) was added by analogy to the raptor,
     # whose 1.4 g digit segments genuinely are unreproducible jitter. ANYmal
@@ -128,11 +129,9 @@ class AnymalDRobotConfig(RobotConfig):
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/anymal_d_nomesh.xml",
             urdf_asset_file_name="urdf/anymal_d/anymal.urdf",
-            usd_asset_file_name="usd/anymal_d/anymal_d.usd",
             # Byte-identical to Isaac Lab 6.0 Nucleus
             # Isaac/IsaacLab/Robots/ANYbotics/ANYmal-D/anymal_d.usd
             lab3_usd_asset_file_name="usd/anymal_d/anymal_d.usd",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/",
             apply_default_visual_material=False,  # keep the USD's authored textures
             replace_cylinder_with_capsule=True,
             thickness=0.01,
@@ -169,11 +168,17 @@ class AnymalDRobotConfig(RobotConfig):
         )
     )
 
+    # 50 Hz policy. These used to be fps=200/decimation=4 blocks on every
+    # PhysX/Newton backend; decimation is now derived as fps // control_hz
+    # (= 4). The blocks are fresh (not the HUMANOID_* templates) so the
+    # quadruped solver tuning is kept exactly; mujoco is left to the derived
+    # default, control_hz * 20 = 1000 fps, which is what it ran at before.
+    control_hz: int = 50
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
+        default_factory=lambda: SimulatorParams.humanoid(
+            50,
             isaacgym=IsaacGymSimParams(
                 fps=200,
-                decimation=4,
                 substeps=2,
                 physx=IsaacGymPhysXParams(
                     num_position_iterations=4,
@@ -183,21 +188,14 @@ class AnymalDRobotConfig(RobotConfig):
             ),
             isaaclab=IsaacLabSimParams(
                 fps=200,
-                decimation=4,
                 physx=IsaacLabPhysXParams(
                     num_position_iterations=4,
                     num_velocity_iterations=0,
                     max_depenetration_velocity=1,
                 ),
             ),
-            genesis=GenesisSimParams(
-                fps=200,
-                decimation=4,
-                substeps=2,
-            ),
             newton=NewtonSimParams(
                 fps=200,
-                decimation=4,
                 use_cuda_graph=True,
                 nconmax=40,
                 njmax=350,

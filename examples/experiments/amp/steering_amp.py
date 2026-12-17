@@ -30,7 +30,6 @@ import importlib.util
 from pathlib import Path
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 # Delegate everything not steering-specific to the plain AMP experiment
@@ -120,22 +119,26 @@ def agent_config(robot_cfg, env_cfg, args):
     cfg = _base.agent_config(robot_cfg, env_cfg, args)
 
     def _add_task_obs(module_cfg):
-        for attr in ("in_keys",):
-            keys = getattr(module_cfg, attr, None)
-            if isinstance(keys, list) and "task_obs" not in keys and \
-                    "max_coords_obs" in keys:
-                keys.append("task_obs")
-        for sub in getattr(module_cfg, "modules", None) or []:
-            _add_task_obs(sub)
+        keys = getattr(module_cfg, "in_keys", None)
+        if isinstance(keys, list) and "task_obs" not in keys and \
+                "max_coords_obs" in keys:
+            keys.append("task_obs")
+        for attr in ("models", "modules"):
+            for sub in getattr(module_cfg, attr, None) or []:
+                _add_task_obs(sub)
+        for attr in ("mu_model", "sigma_model"):
+            sub = getattr(module_cfg, attr, None)
+            if sub is not None:
+                _add_task_obs(sub)
 
     _add_task_obs(cfg.model.actor)
     _add_task_obs(cfg.model.critic)
     if getattr(cfg.model, "disc_critic", None) is not None:
         _add_task_obs(cfg.model.disc_critic)
-    # The model container validates every submodule key against its own
-    # top-level in_keys list.
-    if "task_obs" not in cfg.model.in_keys:
-        cfg.model.in_keys.append("task_obs")
+    # The model's top-level input union is derived from its modules; re-derive
+    # it now that the actor and critics read task_obs too.
+    if hasattr(cfg.model, "__post_init__"):
+        cfg.model.__post_init__()
 
     # Reward mix (IsaacLabASE game controller: task_reward_w 0.5,
     # disc_reward_w 0.5). The base AMP experiment ships agent
@@ -150,35 +153,29 @@ def agent_config(robot_cfg, env_cfg, args):
     return cfg
 
 
-def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
     """Drive-around viewing, same rig as the ASE HLC variant: long episode,
     gamepad auto-detect, markers on the selected robot."""
-    _base.apply_inference_overrides(
-        robot_cfg, simulator_cfg, env_cfg, agent_cfg,
-        terrain_cfg, motion_lib_cfg, scene_lib_cfg, args,
-    )
-    if env_cfg is not None:
-        env_cfg.max_episode_length = 100000
+    base_hook = getattr(_base, "apply_inference_overrides", None)
+    if base_hook is not None:
+        base_hook(configs, args)
+    env_cfg = configs.env
+    if env_cfg is None:
+        return
+    env_cfg.max_episode_length = 100000
 
-        import glob as _glob
-        import logging as _logging
+    import logging as _logging
 
-        _log = _logging.getLogger(__name__)
-        cmd = env_cfg.control_components.get("steering_cmd")
-        if cmd is not None and not getattr(args, "command_source", None):
-            pads = _glob.glob("/dev/input/js*")
-            if pads:
-                cmd.command_source = "gamepad"
-                _log.info("steering: gamepad detected (%s) -- teleop ON", pads[0])
-            else:
-                cmd.command_source = None
-                _log.info("steering: no gamepad -- random command generator")
+    from protomotions.envs.steering.gamepad import find_gamepad
+
+    _log = _logging.getLogger(__name__)
+    cmd = (env_cfg.control_components or {}).get("steering_cmd")
+    if cmd is None or getattr(args, "command_source", None):
+        return
+    pad_dev, pad_name = find_gamepad()
+    if pad_dev:
+        cmd.command_source = "gamepad"
+        _log.info("steering: gamepad detected (%s: %s) -- teleop ON", pad_dev, pad_name)
+    else:
+        cmd.command_source = None
+        _log.info("steering: no gamepad -- random command generator")

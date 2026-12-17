@@ -13,10 +13,9 @@ from protomotions.simulator.isaaclab.config import (
     IsaacLabPhysXParams,
     IsaacLabSimParams,
 )
-from protomotions.simulator.genesis.config import GenesisSimParams
-from protomotions.simulator.newton.config import NewtonSimParams
+from protomotions.simulator.mujoco.config import MujocoSimParams
 from protomotions.components.pose_lib import ControlInfo
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 
@@ -42,6 +41,11 @@ class SamuraiRobotConfig(RobotConfig):
 
     See mjcf/soma23_humanoid.xml for definition.
     """
+
+    # Anatomical forward is root-local -Y (the rig faces -Y at identity root,
+    # like soma23); measured with scripts/identify_robot_facing_axis.py, hand
+    # and foot pairs both at exactly -90 deg.
+    semantic_forward_axis_xy: Tuple[float, float] = (0.0, -1.0)
 
     common_naming_to_robot_body_names: Dict[str, List[str]] = field(
         default_factory=lambda: {
@@ -70,8 +74,6 @@ class SamuraiRobotConfig(RobotConfig):
     asset: RobotAssetConfig = field(
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/samurai.xml",
-            usd_asset_file_name="usd/samurai/samurai.usda",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/Hips/",
             max_linear_velocity=1000.0,
             max_angular_velocity=1000.0,
             angular_damping=0.0,
@@ -96,30 +98,29 @@ class SamuraiRobotConfig(RobotConfig):
         )
     )
 
+    # 30 Hz policy, the same physics as soma23. These used to be isaacgym
+    # fps=60/decimation=2 and isaaclab/newton fps=120/decimation=4 blocks;
+    # decimation is now derived as fps // control_hz. Each passed block
+    # replaces (not merges with) the humanoid template for its backend, so
+    # fields it omits are class defaults, exactly as before; newton falls back
+    # to the humanoid default (120 fps, class-default solver), its old value.
+    # MuJoCo used to run its own class default (1000 fps / 20 = 50 Hz, a
+    # different control rate from every other backend); it now runs the
+    # robot's 30 Hz at 960 fps with implicitfast, as upstream's 30 Hz
+    # humanoids do.
+    control_hz: int = 30
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
-            isaacgym=IsaacGymSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
+        default_factory=lambda: SimulatorParams.humanoid(
+            30,
+            isaacgym=IsaacGymSimParams(fps=60),
             isaaclab=IsaacLabSimParams(
                 fps=120,
-                decimation=4,
                 physx=IsaacLabPhysXParams(
                     num_position_iterations=4,
                     num_velocity_iterations=4,
                     max_depenetration_velocity=1,
                 ),
             ),
-            genesis=GenesisSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
-            newton=NewtonSimParams(
-                fps=120,
-                decimation=4,
-            ),
+            mujoco=MujocoSimParams(fps=960, integrator="implicitfast"),
         )
     )

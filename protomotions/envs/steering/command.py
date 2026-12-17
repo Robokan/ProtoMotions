@@ -10,40 +10,85 @@ walk "bounces" instead of saturating), and the live target ramps toward the
 commanded value at a per-env rate — the tracked target is always smooth, never
 a step. Robot-agnostic: reads root state only.
 
-Wiring (see examples/experiments/ase/steering_ase_hlc.py):
+The control publishes the ``steering_cmd.*`` names (``SteeringCommandContext``
+in ``envs/context_views.py``). Wiring (see
+examples/experiments/ase/steering_ase_hlc.py):
 
     control_components = {"steering_cmd": SteeringCommandControlConfig(...)}
     observation_components = {"task_obs": steering_command_obs_factory()}
     reward_components = {"steering_command_rew": steering_command_reward_factory(...)}
+
+Other controls that consume the command (the MaskedMimic velocity-command
+harness, the ball chase) find this one through :func:`steering_command_for`:
+a control reads only its ``TaskInputs``, so there is no manager to ask, and
+the sibling registers itself under the ``TaskInputs`` both were built from.
 """
 
+from __future__ import annotations
+
+import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor
 
-from protomotions.envs.context_views import SteeringCommandContext
+from protomotions.envs.context_views import EnvContext, SteeringCommandContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
-from protomotions.utils import rotations
-
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
-
-_GRAVITY_MPS2 = 9.81
-
-
-# =============================================================================
-# Control component
-# =============================================================================
-
-
+from protomotions.envs.control.task_inputs import TaskInputs
 from protomotions.simulator.base_simulator.config import (
     MarkerConfig,
     MarkerState,
     VisualizationMarkerConfig,
 )
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 from protomotions.utils import rotations
+
+_GRAVITY_MPS2 = 9.81
+
+
+# =============================================================================
+# Sibling lookup
+# =============================================================================
+
+# id(TaskInputs) -> (weakref to those inputs, [weakrefs to the steering
+# command controls built from them]). The weakref to the inputs guards
+# against a recycled id after an env is torn down.
+_REGISTRY: Dict[int, Tuple[weakref.ref, List[weakref.ref]]] = {}
+
+
+def _register(control: "SteeringCommandControl") -> None:
+    key = id(control.inputs)
+    entry = _REGISTRY.get(key)
+    if entry is None or entry[0]() is not control.inputs:
+        entry = (weakref.ref(control.inputs), [])
+        _REGISTRY[key] = entry
+    entry[1].append(weakref.ref(control))
+
+
+def steering_command_for(inputs: TaskInputs) -> "SteeringCommandControl":
+    """The SteeringCommandControl built from ``inputs`` (i.e. in the same env).
+
+    Exactly one must exist: a consumer of the command is a sibling of one
+    ``SteeringCommandControlConfig`` in the env's ``control_components``.
+    """
+    entry = _REGISTRY.get(id(inputs))
+    live = []
+    if entry is not None and entry[0]() is inputs:
+        live = [ref() for ref in entry[1] if ref() is not None]
+    if len(live) != 1:
+        raise RuntimeError(
+            "expected exactly one SteeringCommandControl in this env's "
+            f"control_components, found {len(live)}: register a "
+            "SteeringCommandControlConfig alongside the component that reads "
+            "the velocity command"
+        )
+    return live[0]
+
+
+# =============================================================================
+# Control component
+# =============================================================================
 
 
 @dataclass
@@ -56,8 +101,8 @@ class SteeringCommandControlConfig(ControlComponentConfig):
         side_vel_max: Lateral command bound (m/s, symmetric).
         heading_change_steps_min/max: Per-env resample interval (steps).
         rate_frac_min/max: Per-step ramp rate toward the commanded value,
-            sampled per env per channel as a fraction of that channel's full
-            range (0.02 = a full-range transition takes 50 steps).
+            sampled per env per channel as a fraction of the remaining gap
+            (first-order lag, see ``_RATE_DT``).
         difficulty_epochs: Command magnitudes scale by
             clamp(epoch / difficulty_epochs, 0.2, 1.0). NOTE: nothing calls
             set_epoch() yet, so values above 1 pin difficulty at 0.2 forever
@@ -82,15 +127,16 @@ class SteeringCommandControlConfig(ControlComponentConfig):
     num_buttons: int = 0
     difficulty_epochs: int = 1
     # "gamepad" = a /dev/input/js0 reader drives the CURRENTLY SELECTED
-    # robot's commands at inference (camera-followed env, cycle with =/-);
-    # all other envs keep the random-walk generator. Auto-detected at viewer
-    # launch by the steering experiment's inference hook; force with
-    # --command-source steering_cmd=gamepad|random. Never set in training.
+    # robot's commands at inference (the viewer's active env,
+    # ``UserInterface.active_env_id``); all other envs keep the random-walk
+    # generator. Auto-detected at viewer launch by the steering experiment's
+    # inference hook; force with --command-source steering_cmd=gamepad|random.
+    # Never set in training.
     # "external" hands the command to another component (e.g. a ball-chase
     # pursuit controller) via set_command(): the random walk is suppressed,
     # but the first-order ramp still runs, so a controller can set a step
     # target and get natural acceleration out of it for free.
-    command_source: str = None
+    command_source: Optional[str] = None
     # Project every command into the region the robot can actually attempt
     # before the policy (or the reward) sees it -- see
     # shape_command_to_achievable. Matters most for teleop: a gamepad stick
@@ -106,43 +152,63 @@ class SteeringCommandControlConfig(ControlComponentConfig):
 _RATE_DT = 0.1
 
 
+def _sample_beta44(n: int, device, generator) -> Tensor:
+    """Beta(4, 4) draws on ``generator``.
+
+    torch.distributions cannot take a generator, so use the order-statistic
+    identity: the 4th smallest of 7 iid U(0,1) draws is exactly Beta(4, 4).
+    """
+    u = torch.rand(n, 7, device=device, generator=generator)
+    return u.sort(dim=-1).values[:, 3]
+
+
 class SteeringCommandControl(ControlComponent):
     """Manages the per-env velocity command random walk and target ramping."""
 
-    def __init__(self, config: SteeringCommandControlConfig, env: "BaseEnv"):
-        super().__init__(config, env)
-        self.config: SteeringCommandControlConfig = config
+    config: SteeringCommandControlConfig
+    namespaces = ("steering_cmd",)
 
-        num_envs, device = self.env.num_envs, self.env.device
+    def __init__(self, config: SteeringCommandControlConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        device = inputs.device
+        constant, add = self.state.constant, self.state.add
         # Bounds per channel: [forward, turn, side]
-        self._lo = torch.tensor(
-            [config.forward_vel_min, -config.turn_vel_max, -config.side_vel_max],
-            device=device, dtype=torch.float,
+        self._lo = constant(
+            "lo",
+            torch.tensor(
+                [config.forward_vel_min, -config.turn_vel_max, -config.side_vel_max],
+                device=device,
+                dtype=torch.float,
+            ),
         )
-        self._hi = torch.tensor(
-            [config.forward_vel_max, config.turn_vel_max, config.side_vel_max],
-            device=device, dtype=torch.float,
+        self._hi = constant(
+            "hi",
+            torch.tensor(
+                [config.forward_vel_max, config.turn_vel_max, config.side_vel_max],
+                device=device,
+                dtype=torch.float,
+            ),
         )
         # Random-walk state (the commanded value) and the ramped live target.
-        self._desired = torch.zeros(num_envs, 3, device=device, dtype=torch.float)
-        self._target = torch.zeros(num_envs, 3, device=device, dtype=torch.float)
-        # Per-env per-channel ramp rates (units per step).
-        self._rates = torch.zeros(num_envs, 3, device=device, dtype=torch.float)
-        self._change_steps = torch.zeros(
-            num_envs, device=device, dtype=torch.int64
-        )
-        self._difficulty = 1.0 if config.difficulty_epochs <= 1 else 0.2
+        self._desired = add("desired", (3,), torch.float, 0.0)
+        self._target = add("target", (3,), torch.float, 0.0)
+        # Per-env per-channel ramp rates (fraction of the remaining gap).
+        self._rates = add("rates", (3,), torch.float, 0.0)
+        self._change_steps = add("change_steps", (), torch.int64, 0)
         # [num_envs, num_buttons], 1.0 while held. Driven by teleop (a
-        # gamepad drives env 0) or scripted tests; zeros during training
-        # unless something sets it.
-        self.button_state = torch.zeros(
-            num_envs, config.num_buttons, device=device, dtype=torch.float
+        # gamepad drives the selected env) or scripted tests; zeros during
+        # training unless something sets it. Read by the ASE HLC agent's
+        # latent-bank override (hlc_agent._button_state).
+        self.button_state = add(
+            "button_state", (config.num_buttons,), torch.float, 0.0
         )
         # Spinning-phase accumulator for the turn marker (rad). The original
         # IsaacLabASE game task animates circle_arrows at the commanded yaw
         # rate; the marker's spin SPEED is the turn command readout.
-        self._turn_anim = torch.zeros(num_envs, device=device, dtype=torch.float)
+        self._turn_anim = add("turn_anim", (), torch.float, 0.0)
+        self._difficulty = 1.0 if config.difficulty_epochs <= 1 else 0.2
         self._gamepad = None
+        _register(self)
 
     def set_epoch(self, current_epoch: int):
         """Difficulty curriculum hook, called by the HLC env adapter each epoch."""
@@ -157,59 +223,60 @@ class SteeringCommandControl(ControlComponent):
         y = torch.where(y > span, 2.0 * span - y, y)
         return lo + y
 
-    def reset(self, env_ids: Tensor):
-        """Random-walk the commands for the given envs (also the mid-episode
-        resample path, mirroring SteeringControl)."""
-        if len(env_ids) == 0:
-            return
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
 
+    def _draw_commands(self, env_ids: Tensor) -> None:
+        """Random-walk the commands of ``env_ids`` and schedule their next change.
+
+        ONLY forward random-walks; turn and side are drawn ABSOLUTELY and
+        afresh every interval. The original assigns them outright --
+            desired_forward_vel = add_with_bounce_min_max(desired_forward_vel,
+                                                          delta, min, max)
+            desired_side_vel    = desired_side_vel      # plain '='
+            desired_turn_vel    = desired_turn_vel      # plain '='
+        (amp_game_controller_task._reset_task) -- and scales turn by
+        turn_vel_range (= turn_vel_max), NOT by the full span.
+
+        Walking the turn channel with a span-scaled delta (the old port) gave
+        it lag-1 autocorrelation ~0.55 and an almost uniform marginal: near-max
+        yaw was commanded ~25% of the time instead of ~1%, and a given env
+        could sit pinned at one turn direction across several resample
+        windows. Beta(4,4)'s whole purpose -- the original's comment calls it
+        "how much it is centered around 0" -- only survives on an ABSOLUTE
+        draw.
+        """
         n = len(env_ids)
-        device = self.env.device
+        device, generator = self.inputs.device, self.inputs.generator
         span = self._hi - self._lo
-
-        # ONLY forward random-walks; turn and side are drawn ABSOLUTELY and
-        # afresh every interval. The original assigns them outright --
-        #     desired_forward_vel = add_with_bounce_min_max(desired_forward_vel,
-        #                                                   delta, min, max)
-        #     desired_side_vel    = desired_side_vel      # plain '='
-        #     desired_turn_vel    = desired_turn_vel      # plain '='
-        # (amp_game_controller_task._reset_task) -- and scales turn by
-        # turn_vel_range (= turn_vel_max), NOT by the full span.
-        #
-        # Walking the turn channel with a span-scaled delta (the old port)
-        # gave it lag-1 autocorrelation ~0.55 and an almost uniform marginal:
-        # near-max yaw was commanded ~25% of the time instead of ~1%, and a
-        # given env could sit pinned at one turn direction across several
-        # resample windows (Eric, 2026-09-13: the command "is only doing it a
-        # little, not for the whole range"). Beta(4,4)'s whole purpose -- the
-        # original's comment calls it "how much it is centered around 0" --
-        # only survives on an ABSOLUTE draw.
         d = self._difficulty
-        beta = torch.distributions.Beta(
-            torch.tensor(4.0, device=device), torch.tensor(4.0, device=device)
+
+        fwd_delta = (
+            (2.0 * torch.rand(n, device=device, generator=generator) - 1.0)
+            * span[0]
+            * d
         )
-        fwd_delta = (2.0 * torch.rand(n, device=device) - 1.0) * span[0] * d
         turn_abs = (
-            (2.0 * beta.sample((n,)) - 1.0) * self.config.turn_vel_max * d
+            (2.0 * _sample_beta44(n, device, generator) - 1.0)
+            * self.config.turn_vel_max
+            * d
         )
         side_abs = (
-            (2.0 * torch.rand(n, device=device) - 1.0)
+            (2.0 * torch.rand(n, device=device, generator=generator) - 1.0)
             * self.config.side_vel_max
             * d
         )
-
         fwd_walk = self._reflect(
             self._desired[env_ids, 0] + fwd_delta, self._lo[0], self._hi[0]
         )
-        self._desired[env_ids] = torch.stack(
-            [fwd_walk, turn_abs, side_abs], dim=-1
-        )
+        self._desired[env_ids] = torch.stack([fwd_walk, turn_abs, side_abs], dim=-1)
 
         # Dimensionless per-step fraction of the REMAINING gap, matching the
         # original's rate ~ U(0.1, 1.0) used as (target-current) * rate * 0.1.
         self._rates[env_ids] = self.config.rate_frac_min + (
             self.config.rate_frac_max - self.config.rate_frac_min
-        ) * torch.rand(n, 3, device=device)
+        ) * torch.rand(n, 3, device=device, generator=generator)
 
         change_steps = torch.randint(
             low=self.config.heading_change_steps_min,
@@ -217,65 +284,54 @@ class SteeringCommandControl(ControlComponent):
             size=(n,),
             device=device,
             dtype=torch.int64,
+            generator=generator,
         )
-        progress = self.env.progress_buf[env_ids]
-        # A fresh episode, i.e. NOT the mid-episode resample path that reuses
-        # this method. reset_buf/terminate_buf mark the envs whose episode was
-        # just ended -- but the very first reset of a run has neither set
-        # (they are freshly allocated zeros, and env.reset() only clears them
-        # AFTER control_manager.reset), so progress_buf == 0 is what catches
-        # it. Without that clause the opening episode skips the spawn-velocity
-        # seeding below and every robot starts from a zero command no matter
-        # what pose RSI dropped it in; in a viewer with terminations off that
-        # first episode is the ONLY episode, so nothing is ever seeded
-        # (Eric, 2026-09-19: "why is it always starting with everything at
-        # 0"). A resample cannot collide with this: _change_steps is set to
-        # progress + at least heading_change_steps_min.
-        is_env_reset = (
-            self.env.reset_buf[env_ids]
-            | self.env.terminate_buf[env_ids]
-            | (progress == 0)
-        )
-        progress = torch.where(is_env_reset, torch.zeros_like(progress), progress)
+        progress = self.inputs.clock.progress_buf[env_ids]
         self._change_steps[env_ids] = progress + change_steps
-        # Fresh episodes: seed BOTH the target and the desired command from
-        # the velocity the robot actually spawned with (RSI drops it at a
-        # random mocap frame, so it may already be mid-trot). Original
-        # IsaacLabASE comment, ported verbatim in spirit: "When we reset we
-        # put the robot in a random place in the motion capture. We want to
-        # make sure we set the desired velocities to match what is in the
-        # motion capture. That way it will learn what poses match what
-        # velocities. This is important when doing gait transitions."
-        # Commanding zero to a spawned-running robot punishes it for the pose
-        # it was placed in. reset() runs after the simulator state write
-        # (env.py: simulator.reset_envs -> control_manager.reset), so the
-        # spawn state is readable here.
-        fresh = env_ids[is_env_reset]
-        if len(fresh) > 0:
-            root = self.env.simulator.get_root_state(fresh)
-            heading = rotations.calc_heading(root.root_rot, True)
-            cos_h, sin_h = torch.cos(heading), torch.sin(heading)
-            vx, vy = root.root_vel[:, 0], root.root_vel[:, 1]
-            seeded = torch.stack(
-                [
-                    cos_h * vx + sin_h * vy,       # forward (heading frame)
-                    root.root_ang_vel[:, 2],       # yaw rate
-                    -sin_h * vx + cos_h * vy,      # lateral (heading frame)
-                ],
-                dim=-1,
-            )
-            # Out-of-range mocap velocities: desired is clipped so the robot
-            # ramps back into range (original clip-the-desired behavior, with
-            # clip_initial_targets_also semantics for the live target too).
-            # The Go2 chain sets clip_initial_targets_also = False, so ONLY
-            # the desired command is clipped: the live target keeps the raw
-            # mocap spawn velocity and ramps back into range.
-            self._target[fresh] = seeded
-            self._desired[fresh] = torch.clamp(seeded, self._lo, self._hi)
-        if self.button_state.shape[1]:
-            self.button_state[env_ids[is_env_reset]] = 0.0
 
-    def set_command(self, cmd: Tensor, env_ids: Tensor = None) -> None:
+    def reset_rows(self, env_ids: Tensor, state: RobotState) -> None:
+        """A fresh episode: draw a schedule, then seed BOTH the target and the
+        desired command from the velocity the robot actually spawned with.
+
+        RSI drops the robot at a random mocap frame, so it may already be
+        mid-trot. Original IsaacLabASE comment, ported in spirit: "When we
+        reset we put the robot in a random place in the motion capture. We
+        want to make sure we set the desired velocities to match what is in
+        the motion capture. That way it will learn what poses match what
+        velocities. This is important when doing gait transitions."
+        Commanding zero to a spawned-running robot punishes it for the pose it
+        was placed in. ``state`` is the post-reset read of these rows, so the
+        opening episode of a run is seeded too.
+        """
+        super().reset_rows(env_ids, state)
+        if len(env_ids) == 0:
+            return
+        self._draw_commands(env_ids)
+
+        heading = rotations.calc_heading(state.root_rot, True)
+        cos_h, sin_h = torch.cos(heading), torch.sin(heading)
+        vx, vy = state.root_vel[:, 0], state.root_vel[:, 1]
+        seeded = torch.stack(
+            [
+                cos_h * vx + sin_h * vy,  # forward (heading frame)
+                state.root_ang_vel[:, 2],  # yaw rate
+                -sin_h * vx + cos_h * vy,  # lateral (heading frame)
+            ],
+            dim=-1,
+        )
+        # Out-of-range mocap velocities: desired is clipped so the robot
+        # ramps back into range. The Go2 chain sets clip_initial_targets_also
+        # = False, so ONLY the desired command is clipped: the live target
+        # keeps the raw mocap spawn velocity and ramps back into range.
+        self._target[env_ids] = seeded
+        self._desired[env_ids] = torch.clamp(seeded, self._lo, self._hi)
+        # button_state rows were cleared by the registry.
+
+    def resample(self, env_ids: Tensor, state: RobotState) -> None:
+        """The mid-episode command change (``advance`` found it due)."""
+        self._draw_commands(env_ids)
+
+    def set_command(self, cmd: Tensor, env_ids: Optional[Tensor] = None) -> None:
         """Drive the command from outside (command_source="external").
 
         Sets the DESIRED command; the existing first-order lag ramps the live
@@ -288,64 +344,68 @@ class SteeringCommandControl(ControlComponent):
         else:
             self._desired[env_ids] = torch.clamp(cmd, self._lo, self._hi)
 
-    def step(self):
-        external = getattr(self.config, "command_source", None) == "external"
-        if not external:
-            resample_mask = self.env.progress_buf >= self._change_steps
-            env_ids = resample_mask.nonzero(as_tuple=False).flatten()
+    def set_buttons(self, state: Tensor, env_ids: Optional[Tensor] = None) -> None:
+        """Teleop hook: set held buttons (1.0 = held) for some/all envs."""
+        if env_ids is None:
+            self.button_state[:] = state
+        else:
+            self.button_state[env_ids] = state
+
+    def _selected_env(self) -> int:
+        """The env the viewer has selected (the one the gamepad drives)."""
+        index = int(getattr(self.inputs.ui, "active_env_id", 0))
+        return index if 0 <= index < self.inputs.num_envs else 0
+
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        if self.config.command_source != "external":
+            due = self.inputs.clock.progress_buf >= self._change_steps
+            env_ids = due.nonzero(as_tuple=False).flatten()
             if len(env_ids) > 0:
-                self.reset(env_ids)
+                self.resample(env_ids, state)
 
         # First-order lag toward the command, exactly as the original's
         # _adjust_by_rate: current += (target - current) * rate * dt, dt=0.1
-        # hard-coded and unrelated to the sim step. The old port slewed at a
-        # constant speed instead, which arrived (and overshot the original's
-        # attenuation) 2-5x faster. Difficulty is already baked into
-        # _desired at draw time, as the original does.
+        # hard-coded and unrelated to the sim step. Difficulty is already
+        # baked into _desired at draw time, as the original does.
         self._target += (self._desired - self._target) * self._rates * _RATE_DT
 
-        if getattr(self.config, "command_source", None) == "gamepad":
-            if self._gamepad is None:
-                from protomotions.envs.steering.gamepad import GamepadReader
-
-                self._gamepad = GamepadReader(
-                    num_buttons=max(self.config.num_buttons, 1)
-                )
-            channels, buttons, pad_active = self._gamepad.state()
-            pad = torch.tensor(
-                channels, device=self.env.device, dtype=torch.float
-            )
-            # The pad drives ONLY the currently selected robot (the one the
-            # viewer camera follows; cycle with =/-). Everyone else keeps
-            # their random-walk commands, exactly like the original task.
-            sel = 0
-            cam = getattr(self.env.simulator, "_camera_target", None)
-            if isinstance(cam, dict):
-                sel = int(cam.get("env", 0))
-            # Only override while the pad is actually being used (per Eric):
-            # an idle controller releases the selected robot back to the
-            # random generator, so it wanders like every other env until a
-            # stick moves again.
-            if pad_active:
-                scale = torch.stack([self._hi[0], self._hi[1], self._hi[2]])
-                self._target[sel] = torch.clamp(pad * scale, self._lo, self._hi)
-                if self.config.num_buttons > 0:
-                    self.button_state[sel] = torch.tensor(
-                        buttons[: self.config.num_buttons],
-                        device=self.env.device,
-                        dtype=torch.float,
-                    )
+        if self.config.command_source == "gamepad":
+            self._apply_gamepad()
 
         # Advance the turn marker's spin phase at the commanded yaw rate,
         # wrapped to +/-2pi exactly as the original does.
-        self._turn_anim += self._target[:, 1] * self.env.dt
+        self._turn_anim += self._target[:, 1] * self.inputs.dt
         two_pi = 2.0 * torch.pi
-        self._turn_anim = torch.where(
+        self._turn_anim[:] = torch.where(
             self._turn_anim > two_pi, self._turn_anim - two_pi, self._turn_anim
         )
-        self._turn_anim = torch.where(
+        self._turn_anim[:] = torch.where(
             self._turn_anim < -two_pi, self._turn_anim + two_pi, self._turn_anim
         )
+        return {}
+
+    def _apply_gamepad(self) -> None:
+        if self._gamepad is None:
+            from protomotions.envs.steering.gamepad import GamepadReader
+
+            self._gamepad = GamepadReader(num_buttons=max(self.config.num_buttons, 1))
+        channels, buttons, pad_active = self._gamepad.state()
+        # The pad drives ONLY the currently selected robot (the viewer's
+        # active env). Everyone else keeps their random-walk commands, exactly
+        # like the original task. An idle controller releases the selected
+        # robot back to the random generator, so it wanders like every other
+        # env until a stick moves again.
+        if not pad_active:
+            return
+        sel = self._selected_env()
+        pad = torch.tensor(channels, device=self.inputs.device, dtype=torch.float)
+        self._target[sel] = torch.clamp(pad * self._hi, self._lo, self._hi)
+        if self.config.num_buttons > 0:
+            self.button_state[sel] = torch.tensor(
+                buttons[: self.config.num_buttons],
+                device=self.inputs.device,
+                dtype=torch.float,
+            )
 
     def command(self) -> Tensor:
         """The command as published: [forward, yaw, lateral], per env.
@@ -366,14 +426,24 @@ class SteeringCommandControl(ControlComponent):
         )
         return torch.stack([fwd, self._target[:, 1], side], dim=-1)
 
-    def set_buttons(self, state: Tensor, env_ids: Tensor = None) -> None:
-        """Teleop hook: set held buttons (1.0 = held) for some/all envs."""
-        if env_ids is None:
-            self.button_state[:] = state
-        else:
-            self.button_state[env_ids] = state
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
+        """Publish the ``steering_cmd.*`` names (see ``SteeringCommandContext``)."""
+        rows = slice(None) if env_ids is None else env_ids
+        cmd = self.command()[rows]
+        return {
+            "steering_cmd.fwd_cmd": cmd[:, 0],
+            "steering_cmd.turn_cmd": cmd[:, 1],
+            "steering_cmd.side_cmd": cmd[:, 2],
+            "steering_cmd.buttons": self.button_state[rows],
+        }
 
-    def create_visualization_markers(self, headless: bool):
+    # ------------------------------------------------------------------
+    # Visualization
+    # ------------------------------------------------------------------
+
+    def create_visualization_markers(
+        self, headless: bool
+    ) -> Dict[str, VisualizationMarkerConfig]:
         """The IsaacLabASE game-controller indicators, original assets:
         a green direction arrow offset by the commanded velocity vector and
         the circle_arrows turn dial spinning at the commanded yaw rate.
@@ -394,17 +464,15 @@ class SteeringCommandControl(ControlComponent):
             ),
         }
 
-    def get_markers_state(self):
+    def get_markers_state(self, state: RobotState) -> Dict[str, MarkerState]:
         """Original marker math (amp_game_controller_task._update_markers):
         direction marker at root_xy + heading_frame_velocity * 0.5, oriented
         to the robot's heading; turn dial at the root, spun by the
-        accumulated phase, flipped about x for negative yaw so the arrows
-        visually reverse. Buttons held -> markers sink to z=-1 (hidden)."""
-        if not self.env.simulator.show_markers:
+        accumulated phase. Buttons held -> markers sink to z=-1 (hidden)."""
+        if self.inputs.headless:
             return {}
-        root_state = self.env.simulator.get_root_state()
-        root_pos = root_state.root_pos
-        heading = rotations.calc_heading(root_state.root_rot, True)
+        root_pos = state.root_pos
+        heading = rotations.calc_heading(state.root_rot, True)
         facing = torch.stack([torch.cos(heading), torch.sin(heading)], dim=-1)
         side = torch.stack(
             [torch.cos(heading + torch.pi / 2), torch.sin(heading + torch.pi / 2)],
@@ -414,7 +482,7 @@ class SteeringCommandControl(ControlComponent):
         up[..., 2] = 1.0
         heading_q = rotations.quat_from_angle_axis(heading, up, True)
 
-        ground = self.env.terrain.get_ground_heights(root_pos[..., :2]).view(-1)
+        ground = self.inputs.ground_height(root_pos[..., :2]).view(-1)
 
         # Direction marker: offset by half the commanded velocity vector.
         # The SHAPED command, so the arrow shows what is actually being asked
@@ -426,16 +494,11 @@ class SteeringCommandControl(ControlComponent):
         dir_pos[..., 0:2] = root_pos[..., 0:2] + facing * fwd + side * lat
         dir_pos[..., 2] = ground + 0.02
 
-        # Turn dial: at the root, spun by the SIGNED accumulated phase.
-        # The original (amp_game_controller_task._update_markers) computes a
-        # flip-about-x for negative yaw but leaves it COMMENTED OUT and
-        # assigns the plain signed rotation:
-        #     turn_marker_rot = quat_from_angle_axis(angular_rotation_position,
-        #                                            heading_axis)
-        # The phase already carries the command's sign, so applying the flip
-        # as well double-negates it -- R_x(pi) . R_z(t) == R_z(-t) . R_x(pi) --
-        # and every dial spins the SAME way regardless of turn direction
-        # (Eric, 2026-09-13: "the rings only turn to the left").
+        # Turn dial: at the root, spun by the SIGNED accumulated phase. The
+        # original computes a flip-about-x for negative yaw but leaves it
+        # COMMENTED OUT; the phase already carries the command's sign, so
+        # applying the flip as well double-negates it and every dial spins
+        # the same way regardless of turn direction.
         turn_q = rotations.quat_from_angle_axis(self._turn_anim, up, True)
         turn_pos = root_pos.clone()
         turn_pos[..., 2] = ground + 0.01
@@ -446,7 +509,7 @@ class SteeringCommandControl(ControlComponent):
             dir_pos[held, 2] = -1.0
             turn_pos[held, 2] = -1.0
 
-        n = self.env.num_envs
+        n = self.inputs.num_envs
         return {
             "steering_dir": MarkerState(
                 translation=dir_pos.view(n, -1, 3),
@@ -458,15 +521,6 @@ class SteeringCommandControl(ControlComponent):
             ),
         }
 
-    def populate_context(self, ctx) -> None:
-        cmd = self.command()
-        ctx.steering_cmd = SteeringCommandContext(
-            fwd_cmd=cmd[:, 0],
-            turn_cmd=cmd[:, 1],
-            side_cmd=cmd[:, 2],
-            buttons=self.button_state,
-        )
-
 
 # =============================================================================
 # Observation kernel
@@ -474,18 +528,21 @@ class SteeringCommandControl(ControlComponent):
 
 
 def compute_steering_command_obs(
-    root_rot: Tensor,
-    root_vel: Tensor,
-    root_ang_vel: Tensor,
-    fwd_cmd: Tensor,
-    turn_cmd: Tensor,
-    side_cmd: Tensor,
-    buttons: Tensor,
+    root_rot: Tensor = EnvContext.current.root_rot,
+    root_vel: Tensor = EnvContext.current.root_vel,
+    # WORLD frame, the same field the reward scores against. The original
+    # feeds self.directional_root_ang_vel (= body_ang_vel_w) to BOTH obs and
+    # reward.
+    root_ang_vel: Tensor = EnvContext.current.root_ang_vel,
+    fwd_cmd: Tensor = EnvContext.steering_cmd.fwd_cmd,
+    turn_cmd: Tensor = EnvContext.steering_cmd.turn_cmd,
+    side_cmd: Tensor = EnvContext.steering_cmd.side_cmd,
+    buttons: Tensor = EnvContext.steering_cmd.buttons,
     w_last: bool = True,
 ) -> Tensor:
     """Command + gait proprioception observation, 12 dims (+1 per button):
     [fwd_cmd, turn_cmd, side_cmd, projected_gravity(3), root_ang_vel(3, WORLD
-    frame, as the original), heading-frame local linear velocity(3)].
+    frame, as the original), heading-frame local linear velocity(3), buttons].
     """
     from protomotions.envs.obs.humanoid import root_projected_gravity
 
@@ -560,16 +617,16 @@ def shape_command_to_achievable(
 
 
 def compute_steering_command_reward(
-    root_rot: Tensor,
-    root_vel: Tensor,
-    root_ang_vel: Tensor,
-    fwd_cmd: Tensor,
-    turn_cmd: Tensor,
-    side_cmd: Tensor,
-    forward_vel_min: float,
-    forward_vel_max: float,
-    turn_vel_max: float,
-    side_vel_max: float,
+    root_rot: Tensor = EnvContext.current.root_rot,
+    root_vel: Tensor = EnvContext.current.root_vel,
+    root_ang_vel: Tensor = EnvContext.current.root_ang_vel,
+    fwd_cmd: Tensor = EnvContext.steering_cmd.fwd_cmd,
+    turn_cmd: Tensor = EnvContext.steering_cmd.turn_cmd,
+    side_cmd: Tensor = EnvContext.steering_cmd.side_cmd,
+    forward_vel_min: float = -1.0,
+    forward_vel_max: float = 4.0,
+    turn_vel_max: float = 2.0,
+    side_vel_max: float = 1.0,
     friction_mu: float = 0.6,
     w_last: bool = True,
     pre_shaped: bool = False,
@@ -631,28 +688,10 @@ def compute_steering_command_reward(
 
 
 def steering_command_obs_factory():
-    from protomotions.envs.context_views import EnvContext
+    """The task observation, bound to ``EnvContext.current`` and ``steering_cmd``."""
     from protomotions.envs.mdp_component import MdpComponent
 
-    return MdpComponent(
-        compute_func=compute_steering_command_obs,
-        dynamic_vars={
-            "root_rot": EnvContext.current.root_rot,
-            "root_vel": EnvContext.current.root_vel,
-            # WORLD frame, the same field the reward scores against. The
-            # original feeds self.directional_root_ang_vel (= body_ang_vel_w)
-            # to BOTH obs (:793) and reward (:829); the old port fed the
-            # body-frame variant to the obs only. Both are angular velocity --
-            # only the frame differed -- and on this corpus the z components
-            # correlate 0.995, so this was a faithfulness fix, not a big one.
-            "root_ang_vel": EnvContext.current.root_ang_vel,
-            "fwd_cmd": EnvContext.steering_cmd.fwd_cmd,
-            "turn_cmd": EnvContext.steering_cmd.turn_cmd,
-            "side_cmd": EnvContext.steering_cmd.side_cmd,
-            "buttons": EnvContext.steering_cmd.buttons,
-        },
-        static_params={"w_last": True},
-    )
+    return MdpComponent.from_kernel(compute_steering_command_obs)
 
 
 def steering_command_reward_factory(
@@ -664,29 +703,19 @@ def steering_command_reward_factory(
     weight: float = 1.0,
     pre_shaped: bool = False,
 ):
-    from protomotions.envs.context_views import EnvContext
+    """The command-tracking reward; ``weight`` becomes its ``RewardMeta``."""
     from protomotions.envs.mdp_component import MdpComponent
+    from protomotions.envs.rewards.meta import RewardMeta
 
-    return MdpComponent(
-        compute_func=compute_steering_command_reward,
-        dynamic_vars={
-            "root_rot": EnvContext.current.root_rot,
-            "root_vel": EnvContext.current.root_vel,
-            "root_ang_vel": EnvContext.current.root_ang_vel,
-            "fwd_cmd": EnvContext.steering_cmd.fwd_cmd,
-            "turn_cmd": EnvContext.steering_cmd.turn_cmd,
-            "side_cmd": EnvContext.steering_cmd.side_cmd,
-        },
-        static_params={
-            "forward_vel_min": forward_vel_min,
-            "forward_vel_max": forward_vel_max,
-            "turn_vel_max": turn_vel_max,
-            "side_vel_max": side_vel_max,
-            "friction_mu": friction_mu,
-            "w_last": True,
-            "weight": weight,
-            "pre_shaped": pre_shaped,
-        },
+    return MdpComponent.from_kernel(
+        compute_steering_command_reward,
+        meta=RewardMeta(weight=weight),
+        forward_vel_min=forward_vel_min,
+        forward_vel_max=forward_vel_max,
+        turn_vel_max=turn_vel_max,
+        side_vel_max=side_vel_max,
+        friction_mu=friction_mu,
+        pre_shaped=pre_shaped,
     )
 
 
@@ -696,6 +725,8 @@ __all__ = [
     "SteeringCommandControl",
     "compute_steering_command_obs",
     "compute_steering_command_reward",
+    "shape_command_to_achievable",
+    "steering_command_for",
     "steering_command_obs_factory",
     "steering_command_reward_factory",
 ]

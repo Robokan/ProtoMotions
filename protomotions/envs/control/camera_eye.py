@@ -39,23 +39,22 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, TYPE_CHECKING
+from typing import Any, Dict, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from protomotions.envs.context_views import EnvContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
+from protomotions.envs.control.chase_world import ChaseWorld
+from protomotions.envs.control.task_inputs import TaskInputs
 from protomotions.simulator.base_simulator.config import (
     MarkerConfig,
     MarkerState,
     VisualizationMarkerConfig,
 )
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 from protomotions.utils import rotations
-
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
 
 
 def project_to_camera(
@@ -163,7 +162,9 @@ class CameraEyeConfig(ControlComponentConfig):
 
     camera: str = "front_camera"
     # Which control component is the demonstrator: it owns the ball, the
-    # lens geometry and the sight test this eye gates.
+    # lens geometry and the sight test this eye gates. Kept for older
+    # bundles; the demonstrator is found by its role ("goal") in the chase
+    # world, there being exactly one.
     goal_component: str = "masked_mimic"
     # What the student is shown: out_res x out_res.
     out_res: int = 224
@@ -192,39 +193,54 @@ class CameraEyeConfig(ControlComponentConfig):
 
 
 class CameraEye(ControlComponent):
-    """Where the student's 224x224 is taken from within the full frame."""
+    """Where the student's 224x224 is taken from within the full frame.
+
+    Registers as the chase world's ``eye``. Advance it LAST among the chase
+    controls: the recorder and the probe take this frame with the current
+    gaze (and ``next_gaze`` as its label), then the eye moves.
+    """
 
     config: CameraEyeConfig
 
-    def __init__(self, config: CameraEyeConfig, env: "BaseEnv"):
-        super().__init__(config, env)
-        n, dev = env.num_envs, env.device
-        self._every = max(int(round(1.0 / (config.hz * env.dt))), 1)
+    def __init__(self, config: CameraEyeConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        self._world = ChaseWorld.of(inputs)
+        self._world.register("eye", self)
+        self._every = max(int(round(1.0 / (config.hz * inputs.dt))), 1)
         self._steps = 0
-        self.center_u = torch.zeros(n, device=dev)
-        self.center_v = torch.zeros(n, device=dev)
-        self.zoom = torch.ones(n, device=dev)
-        self._next: Optional[tuple] = None
+        add = self.state.add
+        self.center_u = add("center_u", (), torch.float, 0.0)
+        self.center_v = add("center_v", (), torch.float, 0.0)
+        self.zoom = add("zoom", (), torch.float, 1.0)
+        # A gaze chosen by someone else (a policy driving the dog): when
+        # set, it replaces the demonstrator's rule for the next frame.
+        self.external = add("external", (3,), torch.float, 0.0)
+        self._has_external = False
+        # Per-step caches of the next / rule gaze, valid for the step they
+        # were computed on (the *_step counters).
+        self._next = add("next_gaze", (3,), torch.float, 0.0)
         self._next_step = -1
-        # A gaze chosen by someone else (a policy driving the dog): when set,
-        # it replaces the demonstrator's rule for the next frame.
-        self._external: Optional[Tensor] = None
+        self._rule = add("rule_gaze", (3,), torch.float, 0.0)
+        self._rule_step = -1
 
     def set_external(self, gaze: Optional[Tensor]) -> None:
         """[N, 3] (u, v, zoom) for the next frame, or None for the built-in rule."""
-        self._external = None if gaze is None else gaze.to(self.zoom.device).float()
+        self._has_external = gaze is not None
+        if gaze is not None:
+            self.external[:] = gaze.to(self.external.device).float()
         self._next_step = -1
 
-    def reset(self, env_ids: Tensor) -> None:
-        self.center_u[env_ids] = 0.0
-        self.center_v[env_ids] = 0.0
-        self.zoom[env_ids] = 1.0
+    def reset_rows(self, env_ids: Tensor, state: RobotState) -> None:
+        super().reset_rows(env_ids, state)
+        # A reset row's cached gaze is stale.
+        self._next_step = self._rule_step = -1
 
-    def populate_context(self, ctx: EnvContext) -> None:
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
         """The gaze is read directly by the recorder and the sight test."""
+        return {}
 
     def _goal(self):
-        return self.env.control_manager.components[self.config.goal_component]
+        return self._world.peer("goal")
 
     def contains(self, u: Tensor, v: Tensor, depth: Tensor, radius_m, tan_h, tan_v):
         """Sight test for the demonstrator: is it inside the CURRENT window."""
@@ -243,27 +259,26 @@ class CameraEye(ControlComponent):
         Computed once per step and cached, so the recorder's label and the
         gaze actually committed at the end of the step are the same numbers.
         """
-        if self._next is not None and self._next_step == self._steps:
-            return torch.stack(self._next, dim=-1)
-        if self._external is not None:
-            z = self._external[:, 2].clamp(1.0, self.config.max_zoom)
+        if self._next_step == self._steps:
+            return self._next.clone()
+        if self._has_external:
+            z = self.external[:, 2].clamp(1.0, self.config.max_zoom)
             half = 1.0 / z
-            cu = torch.maximum(torch.minimum(self._external[:, 0], 1.0 - half), half - 1.0)
-            cv = torch.maximum(torch.minimum(self._external[:, 1], 1.0 - half), half - 1.0)
-            self._next = (cu, cv, z)
-            self._next_step = self._steps
-            return torch.stack(self._next, dim=-1)
-        self._next = tuple(self.rule_gaze().unbind(-1))
+            cu = torch.maximum(torch.minimum(self.external[:, 0], 1.0 - half), half - 1.0)
+            cv = torch.maximum(torch.minimum(self.external[:, 1], 1.0 - half), half - 1.0)
+            self._next[:] = torch.stack([cu, cv, z], dim=-1)
+        else:
+            self._next[:] = self.rule_gaze()
         self._next_step = self._steps
-        return torch.stack(self._next, dim=-1)
+        return self._next.clone()
 
     def rule_gaze(self) -> Tensor:
         """[N, 3] the demonstrator's choice of next gaze from the CURRENT window.
 
         The label, even while something else (a VLA) is aiming the eye.
         """
-        if getattr(self, "_rule", None) is not None and self._rule_step == self._steps:
-            return torch.stack(self._rule, dim=-1)
+        if self._rule_step == self._steps:
+            return self._rule.clone()
         goal = self._goal()
         u, v, depth, tan_h, tan_v = goal._ball_image()
         radius = goal.config.ball_radius_m
@@ -293,9 +308,9 @@ class CameraEye(ControlComponent):
         cv = torch.where(seen, v, self.center_v)
         cu = torch.maximum(torch.minimum(cu, 1.0 - half), half - 1.0)
         cv = torch.maximum(torch.minimum(cv, 1.0 - half), half - 1.0)
-        self._rule = (cu, cv, z)
+        self._rule[:] = torch.stack([cu, cv, z], dim=-1)
         self._rule_step = self._steps
-        return torch.stack(self._rule, dim=-1)
+        return self._rule.clone()
 
     def crop(self, frames: Tensor) -> Tensor:
         """The student's view of a batch of full-resolution frames."""
@@ -307,13 +322,16 @@ class CameraEye(ControlComponent):
         """True on the steps a frame is taken (and the eye then moves)."""
         return (self._steps + 1) % self._every == 0
 
-    def step(self) -> None:
-        # Stepped LAST: the recorder has already written this frame with the
-        # current gaze and next_gaze() as its label; now the eye moves.
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        # Advanced LAST: the recorder has already written this frame with
+        # the current gaze and next_gaze() as its label; now the eye moves.
         if self.is_tick():
             cu, cv, z = self.next_gaze().unbind(-1)
-            self.center_u, self.center_v, self.zoom = cu.clone(), cv.clone(), z.clone()
+            self.center_u[:] = cu
+            self.center_v[:] = cv
+            self.zoom[:] = z
         self._steps += 1
+        return {}
 
     # ------------------------------------------------------------------
     # Visualization
@@ -335,12 +353,12 @@ class CameraEye(ControlComponent):
             )
         }
 
-    def get_markers_state(self) -> Dict[str, MarkerState]:
-        if not self.env.simulator.show_markers:
+    def get_markers_state(self, state: RobotState) -> Dict[str, MarkerState]:
+        if self.inputs.headless:
             return {}
         goal = self._goal()
-        n, k = self.env.num_envs, self.config.outline_dots_per_side
-        dev = self.env.device
+        n, k = self.inputs.num_envs, self.config.outline_dots_per_side
+        dev = self.inputs.device
         half = 1.0 / self.zoom
         u0, u1 = self.center_u - half, self.center_u + half
         v0, v1 = self.center_v - half, self.center_v + half
@@ -359,10 +377,10 @@ class CameraEye(ControlComponent):
         )
         local[..., 0] += goal.config.sight_forward_m
         local[..., 2] += getattr(goal.config, "sight_up_m", 0.0)
-        root = self.env.simulator.get_root_state()
-        rot = root.root_rot.unsqueeze(1).expand(n, 4 * k, 4).reshape(-1, 4)
+        root_pos, root_rot = state.root_pos, state.root_rot
+        rot = root_rot.unsqueeze(1).expand(n, 4 * k, 4).reshape(-1, 4)
         world = rotations.quat_rotate(rot, local.reshape(-1, 3), True).view(n, 4 * k, 3)
-        world = world + root.root_pos.unsqueeze(1)
+        world = world + root_pos.unsqueeze(1)
         quat = torch.zeros(n, 4 * k, 4, device=dev)
         quat[..., 3] = 1.0
         return {"eye_window": MarkerState(translation=world, orientation=quat)}

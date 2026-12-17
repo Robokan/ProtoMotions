@@ -37,7 +37,9 @@ MIN_GB="${MIN_GB:-25}"
 FRAMES="${FRAMES:-600}"
 WORKDIR="${WORKDIR:-/workspace/sparkpack/ProtoMotions}"
 
-RESOLVED="results/${RUN}/resolved_configs_inference.pt"
+# The league run directory: the tournament derives the inference view from
+# its resolved_configs.json bundle (and the experiment_config.py beside it).
+RESOLVED="results/${RUN}"
 LEAGUE_GLOB="results/${RUN}/lightning_logs/*/league/policy_*.ckpt"
 OUT_DIR="output/fight_videos"
 STATE_DIR="${OUT_DIR}/.recorded"

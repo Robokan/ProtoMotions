@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, TYPE_CHECKING
+from typing import Any, Dict, Optional
 
 import torch
 from torch import Tensor
 
-from protomotions.envs.context_views import EnvContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
+from protomotions.envs.control.chase_world import ChaseWorld
+from protomotions.envs.control.task_inputs import TaskInputs
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 from protomotions.simulator.base_simulator.config import (
     MarkerConfig,
     MarkerState,
@@ -26,8 +28,6 @@ from protomotions.simulator.base_simulator.config import (
 )
 from protomotions.utils import rotations
 
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
 
 
 @dataclass
@@ -47,24 +47,35 @@ class CameraMarker(ControlComponent):
 
     config: CameraMarkerConfig
 
-    def __init__(self, config: CameraMarkerConfig, env: "BaseEnv"):
-        super().__init__(config, env)
-        cams = getattr(env.simulator.config, "onboard_cameras", {}) or {}
-        self._cam = cams.get(config.camera)
-        if self._cam is None:
-            print(f"[camera-marker] no onboard camera '{config.camera}' -- nothing to show.", flush=True)
+    def __init__(self, config: CameraMarkerConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        self._world = ChaseWorld.of(inputs)
+        # Looked up when the markers are built (the simulator config is
+        # complete by then), not here.
+        self._cam = None
+        self._looked = False
 
-    def reset(self, env_ids: Tensor) -> None:
-        pass
+    def _camera(self):
+        if not self._looked:
+            self._looked = True
+            self._cam = self._world.onboard_cameras().get(self.config.camera)
+            if self._cam is None:
+                print(
+                    f"[camera-marker] no onboard camera '{self.config.camera}' "
+                    "-- nothing to show.",
+                    flush=True,
+                )
+        return self._cam
 
-    def step(self) -> None:
-        pass
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        return {}
 
-    def populate_context(self, ctx: EnvContext) -> None:
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
         """Visualization only."""
+        return {}
 
     def create_visualization_markers(self, headless: bool) -> Dict[str, VisualizationMarkerConfig]:
-        if headless or self._cam is None:
+        if headless or self._camera() is None:
             return {}
         return {
             "camera_lens": VisualizationMarkerConfig(
@@ -77,11 +88,11 @@ class CameraMarker(ControlComponent):
             ),
         }
 
-    def get_markers_state(self) -> Dict[str, MarkerState]:
-        if self._cam is None or not self.env.simulator.show_markers:
+    def get_markers_state(self, state: RobotState) -> Dict[str, MarkerState]:
+        if self.inputs.headless or self._camera() is None:
             return {}
-        n, dev = self.env.num_envs, self.env.device
-        root = self.env.simulator.get_root_state()
+        n, dev = self.inputs.num_envs, self.inputs.device
+        root = state
         pitch = math.radians(getattr(self._cam, "pitch_deg", 0.0))
         yaw = math.radians(getattr(self._cam, "yaw_deg", 0.0))
         # Optical axis in the body frame: +X, pitched down and yawed left.

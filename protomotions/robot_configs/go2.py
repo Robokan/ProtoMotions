@@ -28,10 +28,9 @@ from protomotions.simulator.isaaclab.config import (
     IsaacLabSimParams,
     IsaacLabPhysXParams,
 )
-from protomotions.simulator.genesis.config import GenesisSimParams
 from protomotions.simulator.newton.config import NewtonSimParams
 from protomotions.components.pose_lib import ControlInfo
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 # Go2 PD gains used in RL (kp=20, kd=0.5 is standard for position-controlled Go2)
@@ -73,6 +72,8 @@ DEFAULT_JOINT_POS = {
 
 @dataclass
 class Go2RobotConfig(RobotConfig):
+    semantic_forward_axis_xy: Tuple[float, float] = (1.0, 0.0)
+
     common_naming_to_robot_body_names: Dict[str, List[str]] = field(
         default_factory=lambda: {
             "all_left_foot_bodies": ["FL_foot", "RL_foot"],
@@ -128,14 +129,12 @@ class Go2RobotConfig(RobotConfig):
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/go2_nomesh.xml",
             urdf_asset_file_name="urdf/go2/go2.urdf",
-            usd_asset_file_name="usd/go2/go2.usd",
             # Local Go2 USD matches the MJCF skeleton (base_link, 17 bodies).
             # Isaac Lab 6.0 Nucleus Go2 (Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd)
             # uses `base` plus Head_upper/Head_lower rigid bodies, so it cannot
             # play ProtoMotions clips without a remapping. Textures live in
             # Props/instanceable_meshes.usd next to this file.
             lab3_usd_asset_file_name="usd/go2/go2.usd",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/go2_description/",
             apply_default_visual_material=False,
             replace_cylinder_with_capsule=True,
             thickness=0.01,
@@ -180,11 +179,17 @@ class Go2RobotConfig(RobotConfig):
         )
     )
 
+    # 50 Hz policy. These used to be fps=200/decimation=4 blocks on every
+    # PhysX/Newton backend; decimation is now derived as fps // control_hz
+    # (= 4). The blocks are fresh (not the HUMANOID_* templates) so the
+    # quadruped solver tuning is kept exactly; mujoco is left to the derived
+    # default, control_hz * 20 = 1000 fps, which is what it ran at before.
+    control_hz: int = 50
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
+        default_factory=lambda: SimulatorParams.humanoid(
+            50,
             isaacgym=IsaacGymSimParams(
                 fps=200,
-                decimation=4,
                 substeps=2,
                 physx=IsaacGymPhysXParams(
                     num_position_iterations=4,
@@ -194,21 +199,14 @@ class Go2RobotConfig(RobotConfig):
             ),
             isaaclab=IsaacLabSimParams(
                 fps=200,
-                decimation=4,
                 physx=IsaacLabPhysXParams(
                     num_position_iterations=4,
                     num_velocity_iterations=0,
                     max_depenetration_velocity=1,
                 ),
             ),
-            genesis=GenesisSimParams(
-                fps=200,
-                decimation=4,
-                substeps=2,
-            ),
             newton=NewtonSimParams(
                 fps=200,
-                decimation=4,
                 use_cuda_graph=True,
                 nconmax=40,
                 njmax=350,

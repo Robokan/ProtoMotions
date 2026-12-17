@@ -25,7 +25,6 @@ robot with an ASE pretrain.
 import argparse
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 LATENT_DIM = 64  # must match the LLC pretrain (ase/mlp.py)
@@ -90,10 +89,13 @@ def motion_lib_config(args: argparse.Namespace):
 
 def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     from protomotions.envs.action import make_pd_action_config
-    from protomotions.envs.component_factories import (
-        reduced_coords_obs_factory,
-        historical_max_coords_obs_factory,
-        max_coords_obs_factory,
+    from protomotions.envs.mdp_component import MdpComponent
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
+        compute_humanoid_reduced_coords_observations,
+    )
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_max_coords_from_state,
     )
     from protomotions.envs.steering.command import (
         SteeringCommandControlConfig,
@@ -115,18 +117,24 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         # Self-state: MUST match the LLC pretrain's max_coords_obs settings
         # (ase/mlp.py: local_obs, root_height, no contacts) -- the frozen LLC
         # consumes this observation verbatim.
-        "max_coords_obs": max_coords_obs_factory(
-            local_obs=True, root_height_obs=True, observe_contacts=False
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations,
+            local_obs=True,
+            root_height_obs=True,
+            observe_contacts=False,
         ),
         "task_obs": steering_command_obs_factory(),
         # Deployable LLCs (v17-era: actor on IMU + encoders) consume
         # reduced_coords_obs; params must match the LLC pretrain exactly
         # (ase/mlp.py deployable path). Privileged LLCs ignore the extra key.
-        "reduced_coords_obs": reduced_coords_obs_factory(
-            root_height_obs=False, root_vel_obs=False
+        "reduced_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_reduced_coords_observations,
+            root_height_obs=False,
+            root_vel_obs=False,
         ),
         # Motion-history window for the frozen discriminator's style reward.
-        "historical_max_coords_obs": historical_max_coords_obs_factory(
+        "historical_max_coords_obs": MdpComponent.from_kernel(
+            compute_historical_max_coords_from_state,
             local_obs=True,
             root_height_obs=True,
             observe_contacts=False,
@@ -145,7 +153,6 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
 
     return EnvConfig(
         max_episode_length=300,
-        num_state_history_steps=HISTORY_STEPS,
         control_components=control_components,
         observation_components=observation_components,
         reward_components=reward_components,
@@ -252,7 +259,6 @@ def agent_config(
     return ASEHLCAgentConfig(
         pretrained_modules=pretrained_modules,
         model=PPOModelConfig(
-            in_keys=hlc_in_keys,
             actor=actor_config,
             critic=critic_config,
             actor_optimizer=OptimizerConfig(_target_="torch.optim.Adam", lr=2e-5),
@@ -285,46 +291,39 @@ def agent_config(
     )
 
 
-def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
     """Drive-around viewing: one long episode, commands keep resampling."""
-    if env_cfg is not None:
-        env_cfg.max_episode_length = 100000
+    env_cfg = configs.env
+    if env_cfg is None:
+        return
+    env_cfg.max_episode_length = 100000
 
-        # Gamepad auto-detect (per Eric): if a pad is plugged in at launch it
-        # drives the commands; otherwise the random generator keeps them and
-        # the markers still show what is commanded. Explicit override wins:
-        # --command-source steering_cmd=gamepad (wait for a pad) or =random.
-        import logging as _logging
+    # Gamepad auto-detect: if a pad is plugged in at launch it drives the
+    # commands; otherwise the random generator keeps them and the markers
+    # still show what is commanded. Explicit override wins (applied by
+    # launch/inference.py after this hook): --command-source
+    # steering_cmd=gamepad (wait for a pad) or =random.
+    import logging as _logging
 
-        from protomotions.envs.steering.gamepad import find_gamepad
+    from protomotions.envs.steering.gamepad import find_gamepad
 
-        _log = _logging.getLogger(__name__)
-        cmd = env_cfg.control_components.get("steering_cmd")
-        if cmd is not None and not getattr(args, "command_source", None):
-            # Probe the device, do not just trust that a js* node exists: any
-            # HID gadget can claim one (this machine's js0 is an "ASRock LED
-            # Controller" whose axes rest pinned at full scale, which used to
-            # pin the viewed robot at max forward + max left yaw).
-            pad_dev, pad_name = find_gamepad()
-            if pad_dev:
-                cmd.command_source = "gamepad"
-                _log.info(
-                    "steering: gamepad detected (%s: %s) -- teleop ON",
-                    pad_dev, pad_name,
-                )
-            else:
-                cmd.command_source = None
-                _log.info(
-                    "steering: no gamepad detected -- random command generator "
-                    "drives (plug a pad in and relaunch, or force with "
-                    "--command-source steering_cmd=gamepad)"
-                )
+    _log = _logging.getLogger(__name__)
+    cmd = (env_cfg.control_components or {}).get("steering_cmd")
+    if cmd is None or getattr(args, "command_source", None):
+        return
+    # Probe the device, do not just trust that a js* node exists: any HID
+    # gadget can claim one (an "ASRock LED Controller" whose axes rest pinned
+    # at full scale used to pin the viewed robot at max forward + max yaw).
+    pad_dev, pad_name = find_gamepad()
+    if pad_dev:
+        cmd.command_source = "gamepad"
+        _log.info(
+            "steering: gamepad detected (%s: %s) -- teleop ON", pad_dev, pad_name
+        )
+    else:
+        cmd.command_source = None
+        _log.info(
+            "steering: no gamepad detected -- random command generator drives "
+            "(plug a pad in and relaunch, or force with "
+            "--command-source steering_cmd=gamepad)"
+        )

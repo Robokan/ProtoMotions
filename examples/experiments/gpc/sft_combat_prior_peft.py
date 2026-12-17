@@ -71,17 +71,21 @@ def motion_lib_config(args: argparse.Namespace):
 
 
 def _tracker_future_steps(args: argparse.Namespace):
-    from protomotions.utils.config_utils import load_resolved_configs_from_checkpoint
+    from protomotions.envs.steps import normalize_steps
+    from protomotions.utils.experiment_configs import (
+        load_experiment_configs_from_checkpoint,
+    )
 
     tracker_checkpoint = getattr(args, "tracker_checkpoint", TRACKER_CHECKPOINT)
-    resolved = load_resolved_configs_from_checkpoint(tracker_checkpoint)
-    mimic_config = resolved["env"].control_components.get("mimic")
+    resolved = load_experiment_configs_from_checkpoint(tracker_checkpoint)
+    mimic_config = resolved.env.control_components.get("mimic")
     if mimic_config is None:
         raise ValueError(
             f"Tracker checkpoint '{tracker_checkpoint}' does not define a "
             "'mimic' control component; cannot infer future_steps."
         )
-    return mimic_config.future_steps
+    # The saved value may still be the int an override wrote.
+    return normalize_steps(mimic_config.future_steps)
 
 
 def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
@@ -93,23 +97,32 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     from protomotions.envs.battle.virtual_opponent import (
         VirtualOpponentControlConfig,
     )
-    from protomotions.envs.component_factories import (
-        max_coords_obs_factory,
-        mimic_target_poses_max_coords_factory,
-        nearest_surface_obs_factory,
-        tracking_error_term_factory,
-    )
     from protomotions.envs.control.mimic_control import MimicControlConfig
+    from protomotions.envs.mdp_component import MdpComponent
     from protomotions.envs.motion_manager.config import MimicMotionManagerConfig
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
+    )
+    from protomotions.envs.obs.nearest_surface_obs import (
+        compute_nearest_surface_vectors,
+    )
+    from protomotions.envs.obs.target_poses import build_max_coords_target_poses
+    from protomotions.envs.terminations.rule import TerminationRule
+    from protomotions.envs.terminations.tracking import max_body_pos_error
 
     observation_components = {
-        "max_coords_obs": max_coords_obs_factory(),
-        "task_obs": battle_task_obs_factory(),
-        "mimic_target_poses": mimic_target_poses_max_coords_factory(
-            with_velocities=True
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations
         ),
-        "nearest_surface": nearest_surface_obs_factory(
-            **nearest_surface_obs_params(robot_cfg),
+        "task_obs": battle_task_obs_factory(),
+        "mimic_target_poses": MdpComponent.from_kernel(
+            build_max_coords_target_poses, with_velocities=True
+        ),
+        "nearest_surface": MdpComponent.from_kernel(
+            compute_nearest_surface_vectors,
+            **nearest_surface_obs_params(
+                robot_cfg, with_objects=getattr(args, "scenes_file", None) is not None
+            ),
         ),
     }
 
@@ -131,7 +144,9 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
             "facing": battle_facing_reward_factory(weight=1.0),
         },
         termination_components={
-            "tracking_error": tracking_error_term_factory(threshold=0.5),
+            "tracking_error": TerminationRule(
+                MdpComponent.from_kernel(max_body_pos_error), 0.5
+            ),
         },
         action_config=make_pd_action_config(robot_cfg),
         motion_manager=MimicMotionManagerConfig(
@@ -196,17 +211,9 @@ def agent_config(
     )
 
 
-def apply_inference_overrides(
-    robot_cfg,
-    simulator_cfg,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args,
-):
+def apply_inference_overrides(configs, args) -> None:
     # Shadow-boxing viewer: free-run the adapter against the virtual opponent.
+    env_cfg = configs.env
     env_cfg.termination_components = {}
     env_cfg.max_episode_length = 1000000
     env_cfg.motion_manager.resample_on_reset = True

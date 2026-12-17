@@ -10,14 +10,16 @@ from protomotions.robot_configs.base import (
 )
 from protomotions.simulator.isaacgym.config import IsaacGymSimParams
 from protomotions.simulator.isaaclab.config import IsaacLabSimParams
-from protomotions.simulator.genesis.config import GenesisSimParams
-from protomotions.simulator.newton.config import NewtonSimParams
-from typing import List, Dict
+from protomotions.simulator.mujoco.config import MujocoSimParams
+from protomotions.components.pose_lib import ControlInfo
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 
 @dataclass
 class AMPRobotConfig(RobotConfig):
+    semantic_forward_axis_xy: Tuple[float, float] = (1.0, 0.0)
+
     common_naming_to_robot_body_names: Dict[str, List[str]] = field(
         default_factory=lambda: {
             "all_right_foot_bodies": ["right_foot"],
@@ -45,34 +47,34 @@ class AMPRobotConfig(RobotConfig):
     asset: RobotAssetConfig = field(
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/amp_humanoid.xml",
-            usd_asset_file_name="usd/amp_humanoid.usda",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/bodies/",
         )
     )
 
     control: ControlConfig = field(
-        default_factory=lambda: ControlConfig(control_type=ControlType.BUILT_IN_PD)
+        default_factory=lambda: ControlConfig(
+            control_type=ControlType.BUILT_IN_PD,
+            # The AMP MJCF declares no actuator force/velocity ranges, so every
+            # DOF gets an explicit torque/speed limit here (the backends have no
+            # silent fallback). The gains (stiffness/damping/armature) stay the
+            # MJCF values. ".*" claims every joint.
+            override_control_info={
+                ".*": ControlInfo(effort_limit=1000, velocity_limit=100)
+            },
+        )
     )
 
+    control_hz: int = 30
+    # Each passed block replaces (not merges with) the humanoid template for its
+    # backend, so fields it omits are class defaults, not the humanoid tuning
+    # (isaacgym and isaaclab here omit physx, so both get class-default PhysX);
+    # newton falls back to the humanoid default (120 fps). implicitfast treats
+    # the PD damping implicitly (Euler only does that for joint damping), which
+    # keeps stiff gains on light links stable.
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
-            isaacgym=IsaacGymSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
-            isaaclab=IsaacLabSimParams(
-                fps=120,
-                decimation=4,
-            ),
-            genesis=GenesisSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
-            newton=NewtonSimParams(
-                fps=120,
-                decimation=4,
-            ),
+        default_factory=lambda: SimulatorParams.humanoid(
+            30,
+            isaacgym=IsaacGymSimParams(fps=60),
+            isaaclab=IsaacLabSimParams(fps=120),
+            mujoco=MujocoSimParams(fps=960, integrator="implicitfast"),
         )
     )

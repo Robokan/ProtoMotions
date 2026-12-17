@@ -76,8 +76,8 @@ class LeagueASEAgent(FullModelLeagueMixin, ASE):
     # ------------------------------------------------------------------
     # Setup: opponent latent buffers sized to the ego half
     # ------------------------------------------------------------------
-    def setup(self):
-        super().setup()
+    def setup(self, *, training: bool = True):
+        super().setup(training=training)
         n = self.env_member.shape[0]
         dim = self.config.ase_parameters.latent_dim
         self._opp_latents = torch.zeros((n, dim), dtype=torch.float, device=self.device)

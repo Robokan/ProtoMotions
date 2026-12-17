@@ -38,7 +38,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, Optional
 
 import torch
 from tensordict import TensorDict
@@ -250,8 +250,8 @@ class LeagueASEHLCAgentConfig(FineTuningAgentConfig):
     # block hosts a different robot, these carry its identity. The opponent's
     # frozen LLC arrives via pretrained_modules["opp_llc"]; opponent HLC
     # snapshots come from the shared pool (published by that robot's league).
-    opponent_robot_name: str = None
-    opponent_robot_config: object = None
+    opponent_robot_name: Optional[str] = None
+    opponent_robot_config: Optional[Any] = None
 
 
 class LeagueASEHLCAgent(FullModelLeagueMixin, FineTuningAgent):
@@ -495,7 +495,7 @@ class LeagueASEHLCAgent(FullModelLeagueMixin, FineTuningAgent):
         count from raw (padded) sim state. Settings MUST match the opponent
         LLC's pretrain (ase/mlp.py: local_obs, root_height, no contacts) —
         the same contract the ego max_coords_obs component documents."""
-        from protomotions.envs.obs import (
+        from protomotions.envs.obs.humanoid import (
             compute_humanoid_max_coords_observations,
         )
 
@@ -517,6 +517,9 @@ class LeagueASEHLCAgent(FullModelLeagueMixin, FineTuningAgent):
             root_height_obs=True,
             observe_contacts=False,
             w_last=True,
+            anchor_body_index=int(
+                getattr(self._opp_rc, "anchor_body_index", 0) or 0
+            ),
         )
 
     @torch.no_grad()
@@ -526,7 +529,7 @@ class LeagueASEHLCAgent(FullModelLeagueMixin, FineTuningAgent):
         MUST match the deployable pretrain (ase/mlp.py deployable path:
         no root height, no root vel) -- the same contract as
         _opp_max_coords."""
-        from protomotions.envs.obs import (
+        from protomotions.envs.obs.humanoid import (
             compute_humanoid_reduced_coords_observations,
         )
         from protomotions.utils import rotations
@@ -687,7 +690,7 @@ class LeagueASEHLCAgent(FullModelLeagueMixin, FineTuningAgent):
         sim = self.env.simulator
         n = self.env.num_matches
         sim.set_active_morphology(ego_ids.to(self.device) + n, use_b)
-        self.env.inner_env.battle_control.set_opponent_family(
+        self.env.inner_env.set_opponent_family(
             ego_ids.to(self.device), use_b.long()
         )
         self.env.inner_env.refresh_default_reset_state()

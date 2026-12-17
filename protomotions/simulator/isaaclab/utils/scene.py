@@ -1,7 +1,7 @@
-import re
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
 from typing import Optional
 from protomotions.components.terrains.terrain import Terrain
 from protomotions.robot_configs.base import RobotConfig
@@ -14,16 +14,19 @@ from isaaclab.sensors import ContactSensorCfg
 from isaaclab.terrains.terrain_importer_cfg import TerrainImporterCfg
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 from protomotions.simulator.isaaclab.utils.usd_utils import TrimeshTerrainImporter
+from protomotions.simulator.isaaclab.utils.actuator_groups import (
+    build_isaaclab_joint_name_map,
+    resolve_actuator_specs_for_control_type,
+)
+from protomotions.simulator.isaaclab.utils.mjcf_to_usd import convert_robot_mjcf_to_usd
+from protomotions.simulator.isaaclab.utils.usd_body_paths import (
+    resolve_robot_prim_paths,
+)
 from protomotions.simulator.isaaclab.config import IsaacLabSimulatorConfig
 from protomotions.simulator.base_simulator.config import ProjectileConfig
 from protomotions.robot_configs.base import ControlType
-
-try:
-    import isaaclab_physx  # noqa: F401
-
-    _ISAACLAB3 = True
-except ImportError:
-    _ISAACLAB3 = False
+from protomotions.assets import resolve_asset_root
+from protomotions.simulator.base_simulator.contacts import ContactLayout
 
 
 @configclass
@@ -33,6 +36,18 @@ class TrimeshTerrainImporterCfg(TerrainImporterCfg):
     terrain_type: str = "trimesh"
     terrain_vertices: list = None
     terrain_faces: list = None
+
+
+_ROBOT_PRIM_ROOT = "/World/envs/env_.*/Robot"
+_NEWTON_BACKENDS = ("newton", "newton_mjwarp")
+
+
+def _resolve_robot_asset_file(robot_config: RobotConfig, file_name: str) -> str:
+    """Absolute path of a robot-asset-relative file (prebuilt/variant USDs)."""
+    path = Path(file_name).expanduser()
+    if not path.is_absolute():
+        path = resolve_asset_root(robot_config.asset.asset_root) / path
+    return str(path.resolve())
 
 
 def _onboard_camera_cfg(name, cam, robot_config, body_prim_paths):
@@ -51,14 +66,7 @@ def _onboard_camera_cfg(name, cam, robot_config, body_prim_paths):
         from isaaclab.sensors import CameraCfg as _CameraCfg
 
     body_name = cam.body_name or robot_config.anchor_body_name
-    if body_prim_paths is not None:
-        from protomotions.simulator.isaaclab.utils.usd_body_paths import (
-            contact_sensor_prim_path,
-        )
-
-        body_path = contact_sensor_prim_path(body_name, body_prim_paths)
-    else:
-        body_path = f"{robot_config.asset.usd_bodies_root_prim_path}{body_name}"
+    body_path = f"{_ROBOT_PRIM_ROOT}/{body_prim_paths[body_name]}"
 
     # "world" convention: the camera looks along the parent body's +X with +Z
     # up, which for a robot is straight ahead and level -- so an identity
@@ -116,7 +124,7 @@ class SceneCfg(InteractiveSceneCfg):
     ):
         super().__init__(*args, **kwargs)
 
-        activate_contact_sensors = robot_config.contact_bodies is not None
+        activate_contact_sensors = bool(robot_config.contact_bodies)
 
         # lights
         if True:  # pretty:
@@ -136,9 +144,7 @@ class SceneCfg(InteractiveSceneCfg):
                 ),
             )
 
-        num_objects_per_scene = 0
         if scene_cfgs is not None:
-            num_objects_per_scene = len(scene_cfgs)
             for obj_idx, obj_configs in enumerate(scene_cfgs):
                 spawn_cfg = sim_utils.MultiAssetSpawnerCfg(
                     activate_contact_sensors=activate_contact_sensors,
@@ -152,20 +158,6 @@ class SceneCfg(InteractiveSceneCfg):
                     init_state=RigidObjectCfg.InitialStateCfg(),
                 )
                 setattr(self, f"object_{obj_idx}", object)
-
-                # Object contact sensors are used to detect collisions between objects.
-                object_contact_paths = ["/World/ground/terrain/mesh"]
-                for i in range(num_objects_per_scene):
-                    if i != obj_idx:
-                        object_contact_paths.append(f"/World/envs/env_.*/Object_{i}")
-                if activate_contact_sensors:
-                    object_sensor_cfg = ContactSensorCfg(
-                        prim_path=f"/World/envs/env_.*/Object_{obj_idx}",
-                        # debug_vis=True,
-                        filter_prim_paths_expr=object_contact_paths,
-                        history_length=config.sim.decimation,
-                    )
-                    setattr(self, f"object_{obj_idx}_contact_sensor", object_sensor_cfg)
 
         # Projectile rigid objects (always created, independent of scene objects)
         if projectile_config is not None:
@@ -192,7 +184,11 @@ class SceneCfg(InteractiveSceneCfg):
                         ),
                     ),
                     init_state=RigidObjectCfg.InitialStateCfg(
-                        pos=(0.0, 0.0, projectile_config.hide_z)
+                        pos=(
+                            float(proj_idx),
+                            float(proj_idx),
+                            projectile_config.hidden_z_for_index(proj_idx),
+                        )
                     ),
                 )
                 setattr(self, f"projectile_{proj_idx}", proj_cfg)
@@ -210,255 +206,176 @@ class SceneCfg(InteractiveSceneCfg):
         # the mode after finalize does NOT help (verified). Explicit PD has Lab
         # compute the torque and Newton apply it: 0.097 rad / 3.4 Nm, matching
         # PhysX's 0.069 / 2.0.
-        _newton_backend = getattr(config, "physics_backend", "physx") in (
-            "newton",
-            "newton_mjwarp",
-        )
+        newton_backend = getattr(config, "physics_backend", "physx") in _NEWTON_BACKENDS
         ActuatorConfig = (
             ImplicitActuatorCfg
             if robot_config.control.control_type == ControlType.BUILT_IN_PD
-            and not _newton_backend
+            and not newton_backend
             else IdealPDActuatorCfg
         )
-        body_prim_paths = None
-        if _ISAACLAB3:
-            from protomotions.simulator.isaaclab.utils.actuator_groups import (
-                build_isaaclab_joint_name_map,
-                resolve_actuator_specs_for_control_type,
-            )
-            from protomotions.simulator.isaaclab.utils.mjcf_to_usd import (
-                convert_robot_mjcf_to_usd,
-            )
-            from protomotions.simulator.isaaclab.utils.usd_body_paths import (
-                resolve_robot_prim_paths,
+        joint_names = build_isaaclab_joint_name_map(robot_config.kinematic_info)
+        isaaclab_control_info = {
+            joint_names.semantic_to_backend[name]: control_info
+            for name, control_info in robot_config.control.control_info.items()
+        }
+        actuator_groups = resolve_actuator_specs_for_control_type(
+            isaaclab_control_info, robot_config.control.control_type
+        )
+        for actuator_group in actuator_groups:
+            actuators[actuator_group.name] = ActuatorConfig(
+                joint_names_expr=list(actuator_group.joint_names_expr),
+                **actuator_group.params,
             )
 
-            joint_names = build_isaaclab_joint_name_map(robot_config.kinematic_info)
-            isaaclab_control_info = {
-                joint_names.semantic_to_backend[name]: control_info
-                for name, control_info in robot_config.control.control_info.items()
-            }
-            for actuator_group in resolve_actuator_specs_for_control_type(
-                isaaclab_control_info, robot_config.control.control_type
-            ):
-                actuators[actuator_group.name] = ActuatorConfig(
-                    joint_names_expr=list(actuator_group.joint_names_expr),
-                    **actuator_group.params,
-                )
+        # Derive USD from the robot MJCF via IsaacLab 3 MjcfConverter, unless
+        # the robot ships a prebuilt Lab 3 USD (fork: lab3_usd_asset_file_name).
+        lab3_usd = getattr(robot_config.asset, "lab3_usd_asset_file_name", None)
+        if lab3_usd:
+            robot_usd_path = _resolve_robot_asset_file(robot_config, lab3_usd)
+        else:
+            robot_usd_path = convert_robot_mjcf_to_usd(robot_config.asset)
+        opponent_usd = getattr(robot_config.asset, "opponent_usd_asset_file_name", None)
+        opponent_usd_path = (
+            _resolve_robot_asset_file(robot_config, opponent_usd)
+            if opponent_usd
+            else None
+        )
+        if newton_backend:
+            # Same recipe our own Newton engine uses before finalize
+            # (simulator/newton/simulator.py: approximate_meshes
+            # "convex_hull"). MuJoCo-Warp generating contacts against raw
+            # meshes diverges: Atlas (118 mesh collision geoms) blew up to
+            # 3e13 by step 3, while shape-based ANYmal was fine. Baking
+            # convexHull collision into the USD is the USD-side equivalent.
+            from protomotions.simulator.isaaclab.utils.collision_baking import (
+                ensure_baked_collision_usd,
+            )
 
-            lab3_usd = getattr(robot_config.asset, "lab3_usd_asset_file_name", None)
-            keep_authored_look = not (
-                getattr(robot_config.asset, "override_visual_material", True)
-                and getattr(
-                    robot_config.asset, "apply_default_visual_material", True
+            robot_usd_path = str(
+                ensure_baked_collision_usd(
+                    original_path=robot_usd_path, approximation="convexHull"
                 )
             )
-            visual_material = (
-                None
-                if keep_authored_look
-                else sim_utils.PreviewSurfaceCfg(
-                    diffuse_color=(0.9, 0.9, 0.9), metallic=0.5
-                )
-            )
-            if lab3_usd:
-                from pathlib import Path
-
-                asset_root = Path(robot_config.asset.asset_root)
-                if not asset_root.is_absolute():
-                    asset_root = Path(__file__).resolve().parents[4] / asset_root
-                robot_usd_path = str((asset_root / lab3_usd).resolve())
-            else:
-                robot_usd_path = convert_robot_mjcf_to_usd(robot_config.asset)
-            if _newton_backend:
-                # Same recipe our own Newton engine uses before finalize
-                # (simulator/newton/simulator.py: approximate_meshes
-                # "convex_hull"). MuJoCo-Warp generating contacts against raw
-                # meshes diverges: Atlas (118 mesh collision geoms) blew up to
-                # 3e13 by step 3, while shape-based ANYmal was fine. Baking
-                # convexHull collision into the USD is the USD-side equivalent.
-                from protomotions.simulator.isaaclab.utils.collision_baking import (
-                    ensure_baked_collision_usd,
-                )
-
-                robot_usd_path = str(
+            if opponent_usd_path is not None:
+                opponent_usd_path = str(
                     ensure_baked_collision_usd(
-                        original_path=robot_usd_path, approximation="convexHull"
+                        original_path=opponent_usd_path, approximation="convexHull"
                     )
                 )
-            contact_body_names = (
-                robot_config.contact_bodies if activate_contact_sensors else []
+        # contact_bodies may be "all" or glob selectors; expand like the
+        # simulator's ContactLayout so names match its rows.
+        contact_body_names = (
+            list(
+                ContactLayout.build(
+                    robot_config.kinematic_info.body_names,
+                    0,
+                    0,
+                    contact_bodies=robot_config.contact_bodies,
+                ).body_index
             )
-            # Onboard cameras hang off a body too, and that body is often not
-            # one of the contact bodies -- resolve both sets in one pass.
-            camera_body_names = [
-                cam.body_name or robot_config.anchor_body_name
-                for cam in getattr(config, "onboard_cameras", {}).values()
-            ]
-            articulation_root_prim_path, body_prim_paths = resolve_robot_prim_paths(
-                robot_usd_path,
-                list(dict.fromkeys(list(contact_body_names) + camera_body_names)),
-            )
-            default_joint_pos = (
-                {
-                    joint_names.semantic_to_backend[name]: float(
-                        robot_config.default_dof_pos[i]
-                    )
-                    for i, name in enumerate(robot_config.kinematic_info.dof_names)
-                }
-                if robot_config.default_dof_pos is not None
-                else {".*": 0.0}
-            )
-            self.robot = ArticulationCfg(
-                prim_path="/World/envs/env_.*/Robot",
-                articulation_root_prim_path=articulation_root_prim_path,
-                spawn=sim_utils.UsdFileCfg(
-                    usd_path=robot_usd_path,
-                    activate_contact_sensors=activate_contact_sensors,
-                    rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                        disable_gravity=robot_config.asset.disable_gravity,
-                        retain_accelerations=False,
-                        linear_damping=robot_config.asset.linear_damping,
-                        angular_damping=robot_config.asset.angular_damping,
-                        max_linear_velocity=robot_config.asset.max_linear_velocity,
-                        max_angular_velocity=robot_config.asset.max_angular_velocity,
-                        max_depenetration_velocity=config.sim.physx.max_depenetration_velocity,
-                    ),
-                    articulation_props=sim_utils.ArticulationRootPropertiesCfg(
-                        enabled_self_collisions=robot_config.asset.self_collisions,
-                        solver_position_iteration_count=config.sim.physx.num_position_iterations,
-                        solver_velocity_iteration_count=config.sim.physx.num_velocity_iterations,
-                    ),
-                    collision_props=sim_utils.CollisionPropertiesCfg(
-                        contact_offset=config.sim.physx.contact_offset,
-                        rest_offset=config.sim.physx.rest_offset,
-                        collision_enabled=getattr(
-                            robot_config.asset, "collision_enabled", None
-                        ),
-                    ),
-                    visual_material=visual_material,
+            if activate_contact_sensors
+            else []
+        )
+        # Onboard cameras hang off a body too, and that body is often not
+        # one of the contact bodies -- resolve both sets in one pass.
+        camera_body_names = [
+            cam.body_name or robot_config.anchor_body_name
+            for cam in (getattr(config, "onboard_cameras", None) or {}).values()
+        ]
+        articulation_root_prim_path, body_prim_paths = resolve_robot_prim_paths(
+            robot_usd_path,
+            list(dict.fromkeys(contact_body_names + camera_body_names)),
+        )
+
+        # Robots that opt out (override_visual_material=False, or go2-training's
+        # apply_default_visual_material=False) keep their authored look.
+        keep_authored_look = not (
+            getattr(robot_config.asset, "override_visual_material", True)
+            and getattr(robot_config.asset, "apply_default_visual_material", True)
+        )
+        visual_material = (
+            None
+            if keep_authored_look
+            else sim_utils.PreviewSurfaceCfg(diffuse_color=(0.9, 0.9, 0.9), metallic=0.5)
+        )
+
+        def _robot_usd_cfg(usd_path, visual_material):
+            return sim_utils.UsdFileCfg(
+                usd_path=usd_path,
+                activate_contact_sensors=activate_contact_sensors,
+                rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                    disable_gravity=robot_config.asset.disable_gravity,
+                    retain_accelerations=False,
+                    linear_damping=robot_config.asset.linear_damping,
+                    angular_damping=robot_config.asset.angular_damping,
+                    max_linear_velocity=robot_config.asset.max_linear_velocity,
+                    max_angular_velocity=robot_config.asset.max_angular_velocity,
+                    max_depenetration_velocity=config.sim.physx.max_depenetration_velocity,
                 ),
-                # Height comes from write_root_state (Hip). Do not lift the
-                # spawned USD prim — Lab 3 MJCF converts bake a worldbody
-                # floor under /Geometry, and raising the prim lifts that
-                # plane through the torso so the robot is shoved up ~1 m.
-                init_state=ArticulationCfg.InitialStateCfg(
-                    pos=(0.0, 0.0, 0.0),
-                    joint_pos=default_joint_pos,
-                    joint_vel={".*": 0.0},
+                articulation_props=sim_utils.ArticulationRootPropertiesCfg(
+                    enabled_self_collisions=robot_config.asset.self_collisions,
+                    solver_position_iteration_count=config.sim.physx.num_position_iterations,
+                    solver_velocity_iteration_count=config.sim.physx.num_velocity_iterations,
                 ),
-                actuators=actuators,
+                collision_props=sim_utils.CollisionPropertiesCfg(
+                    contact_offset=config.sim.physx.contact_offset,
+                    rest_offset=config.sim.physx.rest_offset,
+                    collision_enabled=getattr(
+                        robot_config.asset, "collision_enabled", None
+                    ),
+                ),
+                visual_material=visual_material,
+            )
+
+        if opponent_usd_path is not None:
+            # Paired battle envs: ego half (envs 0..N/2-1) uses the base USD,
+            # opponent half uses the variant, so fighters are tellable apart.
+            # A per-env list plus the forced sequential clone strategy
+            # (IsaacLabSimulator) makes the split exact. Requires
+            # replicate_physics off (viewer-scale env counts only). No material
+            # override -- the different USD colors are the whole point. The
+            # variant must share the base USD's prim layout (body paths and
+            # articulation root are resolved from the base USD).
+            half = self.num_envs // 2
+            robot_spawn = sim_utils.MultiAssetSpawnerCfg(
+                assets_cfg=(
+                    [_robot_usd_cfg(robot_usd_path, None)] * half
+                    + [_robot_usd_cfg(opponent_usd_path, None)]
+                    * (self.num_envs - half)
+                ),
+                random_choice=False,
+                activate_contact_sensors=activate_contact_sensors,
             )
         else:
-            # One actuator per DOF costs a full Python-level actuator model
-            # evaluation per joint per physics step: on the 210-dof raptor that
-            # was 69% of inference wall-clock (py-spy), dwarfing physics (7%)
-            # and rendering (4%). DOFs sharing identical parameters behave
-            # identically, so bucket them into one vectorised actuator each.
-            _buckets = {}
-            for dof_name, control_info in robot_config.control.control_info.items():
-                stiffness = control_info.stiffness
-                damping = control_info.damping
-                if robot_config.control.control_type != ControlType.BUILT_IN_PD:
-                    stiffness = 0.0
-                    damping = 0.0
-                kwargs = {
-                    key: value
-                    for key, value in {
-                        "stiffness": stiffness,
-                        "damping": damping,
-                        "armature": control_info.armature,
-                        "effort_limit_sim": control_info.effort_limit,
-                        "velocity_limit_sim": control_info.velocity_limit,
-                        "friction": control_info.friction,
-                    }.items()
-                    if value is not None
-                }
-                _buckets.setdefault(
-                    tuple(sorted(kwargs.items())), []).append(dof_name)
-            for _key, _dofs in _buckets.items():
-                # Escape regex metacharacters: joint_names_expr is regex-matched.
-                actuators[f"group_{len(actuators)}"] = ActuatorConfig(
-                    joint_names_expr=[re.escape(d) for d in _dofs], **dict(_key)
-                )
+            robot_spawn = _robot_usd_cfg(robot_usd_path, visual_material)
 
-            # articulation
-            def _robot_usd_cfg(usd_file_name, visual_material):
-                return sim_utils.UsdFileCfg(
-                    usd_path=f"{robot_config.asset.asset_root}/{usd_file_name}",
-                    activate_contact_sensors=activate_contact_sensors,
-                    rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                        disable_gravity=robot_config.asset.disable_gravity,
-                        retain_accelerations=False,
-                        linear_damping=robot_config.asset.linear_damping,
-                        angular_damping=robot_config.asset.angular_damping,
-                        max_linear_velocity=robot_config.asset.max_linear_velocity,
-                        max_angular_velocity=robot_config.asset.max_angular_velocity,
-                        max_depenetration_velocity=config.sim.physx.max_depenetration_velocity,
-                    ),
-                    articulation_props=sim_utils.ArticulationRootPropertiesCfg(
-                        enabled_self_collisions=robot_config.asset.self_collisions,
-                        solver_position_iteration_count=config.sim.physx.num_position_iterations,
-                        solver_velocity_iteration_count=config.sim.physx.num_velocity_iterations,
-                    ),
-                    collision_props=sim_utils.CollisionPropertiesCfg(
-                        contact_offset=config.sim.physx.contact_offset,
-                        rest_offset=config.sim.physx.rest_offset,
-                        collision_enabled=getattr(
-                            robot_config.asset, "collision_enabled", None
-                        ),
-                    ),
-                    visual_material=visual_material,
+        default_joint_pos = (
+            {
+                joint_names.semantic_to_backend[name]: float(
+                    robot_config.default_dof_pos[i]
                 )
+                for i, name in enumerate(robot_config.kinematic_info.dof_names)
+            }
+            if robot_config.default_dof_pos is not None
+            else {".*": 0.0}
+        )
 
-            override_material = (
-                sim_utils.PreviewSurfaceCfg(diffuse_color=(0.9, 0.9, 0.9), metallic=0.5)
-                if (
-                    getattr(robot_config.asset, "override_visual_material", True)
-                    and getattr(
-                        robot_config.asset, "apply_default_visual_material", True
-                    )  # go2-training's spelling of the same opt-out
-                )
-                else None
-            )
-            opponent_usd = getattr(
-                robot_config.asset, "opponent_usd_asset_file_name", None
-            )
-            if opponent_usd:
-                # Paired battle envs: ego half (envs 0..N/2-1) uses the base USD,
-                # opponent half uses the variant, so fighters are tellable apart.
-                # spawn_multi_asset assigns assets_cfg[index % len] per env, so a
-                # per-env list makes the split exact. Requires replicate_physics
-                # off (viewer-scale env counts only). No material override — the
-                # different USD colors are the whole point.
-                half = self.num_envs // 2
-                robot_spawn = sim_utils.MultiAssetSpawnerCfg(
-                    assets_cfg=(
-                        [_robot_usd_cfg(robot_config.asset.usd_asset_file_name, None)]
-                        * half
-                        + [_robot_usd_cfg(opponent_usd, None)]
-                        * (self.num_envs - half)
-                    ),
-                    random_choice=False,
-                    activate_contact_sensors=activate_contact_sensors,
-                )
-            else:
-                robot_spawn = _robot_usd_cfg(
-                    robot_config.asset.usd_asset_file_name, override_material
-                )
-
-            self.robot = ArticulationCfg(
-                prim_path="/World/envs/env_.*/Robot",
-                spawn=robot_spawn,
-                init_state=ArticulationCfg.InitialStateCfg(
-                    pos=(0.0, 0.0, robot_config.default_root_height),
-                    joint_pos={
-                        name: float(robot_config.default_dof_pos[i])
-                        for i, name in enumerate(robot_config.kinematic_info.dof_names)
-                    } if robot_config.default_dof_pos is not None else {".*": 0.0},
-                    joint_vel={".*": 0.0},
-                ),
-                actuators=actuators,
-            )
+        # articulation
+        self.robot = ArticulationCfg(
+            prim_path=_ROBOT_PRIM_ROOT,
+            articulation_root_prim_path=articulation_root_prim_path,
+            spawn=robot_spawn,
+            # Height comes from write_root_state at reset. Do not lift the
+            # spawned USD prim: the converted USD's articulation root is
+            # already at the asset origin (sanitize_converted_mjcf_usd), and
+            # raising the prim before the first reset shoves the robot up.
+            init_state=ArticulationCfg.InitialStateCfg(
+                pos=(0.0, 0.0, 0.0),
+                joint_pos=default_joint_pos,
+                joint_vel={".*": 0.0},
+            ),
+            actuators=actuators,
+        )
 
         # Apply disable_gravity setting for all robot types if specified
         if (
@@ -466,43 +383,36 @@ class SceneCfg(InteractiveSceneCfg):
             and robot_config.asset.disable_gravity
         ):
             # Only modify disable_gravity field, keeping all other settings
-            new_rigid_props = self.robot.spawn.rigid_props.replace(disable_gravity=True)
-            self.robot.spawn = self.robot.spawn.replace(rigid_props=new_rigid_props)
-
-        if activate_contact_sensors:
-            sensing_filter = ["/World/ground/terrain/mesh"]
-            for obj_idx in range(num_objects_per_scene):
-                sensing_filter.append(f"/World/envs/env_.*/Object_{obj_idx}")
-            if getattr(config, "physics_backend", "physx") in (
-                "newton",
-                "newton_mjwarp",
-            ):
-                # Lab 3's Newton contact sensor resolves each filter entry to a
-                # BODY label in the Newton model. The ground plane is not a body
-                # there, so a ground filter fails initialization outright ("No
-                # bodies matched the counterpart pattern(s)"). Unfiltered sensing
-                # reports the body's NET contact force, which is what the foot
-                # contact observations consume anyway.
-                sensing_filter = []
-            for body_name in robot_config.contact_bodies:
-                if _ISAACLAB3:
-                    from protomotions.simulator.isaaclab.utils.usd_body_paths import (
-                        contact_sensor_prim_path,
-                    )
-
-                    prim_path = contact_sensor_prim_path(body_name, body_prim_paths)
-                else:
-                    prim_path = (
-                        f"{robot_config.asset.usd_bodies_root_prim_path}{body_name}"
-                    )
-                contact_sensor_cfg = ContactSensorCfg(
-                    prim_path=prim_path,
-                    filter_prim_paths_expr=sensing_filter,
-                    history_length=config.sim.decimation,
+            if isinstance(self.robot.spawn, sim_utils.MultiAssetSpawnerCfg):
+                pass  # each UsdFileCfg was already built from asset.disable_gravity
+            else:
+                new_rigid_props = self.robot.spawn.rigid_props.replace(
+                    disable_gravity=True
                 )
-                setattr(self, f"contact_sensor_{body_name}", contact_sensor_cfg)
+                self.robot.spawn = self.robot.spawn.replace(
+                    rigid_props=new_rigid_props
+                )
 
-        for cam_name, cam in getattr(config, "onboard_cameras", {}).items():
+        if activate_contact_sensors and newton_backend:
+            # Fork: Lab 3 + Newton physics. The PhysX contact-matrix view the
+            # simulator builds does not exist under Newton, so fall back to one
+            # per-body ContactSensor reporting the body's NET force; the
+            # simulator folds it into the "terrain" partner column. Lab 3's
+            # Newton contact sensor resolves each filter entry to a BODY label;
+            # the ground plane is not a body there, so a ground filter fails
+            # initialization outright -- hence unfiltered.
+            for body_name in contact_body_names:
+                setattr(
+                    self,
+                    f"contact_sensor_{body_name}",
+                    ContactSensorCfg(
+                        prim_path=f"{_ROBOT_PRIM_ROOT}/{body_prim_paths[body_name]}",
+                        filter_prim_paths_expr=[],
+                        history_length=1,
+                    ),
+                )
+
+        for cam_name, cam in (getattr(config, "onboard_cameras", None) or {}).items():
             setattr(
                 self,
                 cam_name,

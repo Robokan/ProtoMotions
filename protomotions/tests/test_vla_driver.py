@@ -12,9 +12,10 @@ from protomotions.envs.control.vla_driver import targets_to_world
 from protomotions.utils import rotations
 
 
-class _Terrain:
-    def get_ground_heights(self, xy):
-        return 0.1 * xy[..., 0:1]  # a slope, so "height above ground" matters
+def _slope(xy):
+    """A ground query ([n, 2] -> [n]) on a slope, so "height above ground"
+    matters."""
+    return 0.1 * xy[:, 0]
 
 
 def _quat(yaw, pitch):
@@ -31,7 +32,7 @@ def test_masked_targets_round_trip():
     n, steps, bodies = 3, 5, 6
     cond = torch.tensor([0, 2, 3, 5])
     goal = SimpleNamespace(
-        env=SimpleNamespace(robot_config=SimpleNamespace(kinematic_info=SimpleNamespace(
+        inputs=SimpleNamespace(robot=SimpleNamespace(kinematic_info=SimpleNamespace(
             body_names=[f"b{i}" if i else "base_link" for i in range(bodies)]))),
         conditionable_body_ids=cond,
     )
@@ -47,10 +48,9 @@ def test_masked_targets_round_trip():
         ref_pos=ref_pos, ref_rot=ref_rot, target_bodies_masks=masks.view(n, -1),
         time_offsets=torch.rand(n, steps),
     )
-    terrain = _Terrain()
-    act = masked_targets(mm, goal, root, terrain)
+    act = masked_targets(mm, goal, root.root_pos, root.root_rot, _slope)
     assert act.shape[1] == len(masked_target_names(goal))
-    pos, rot, bits, seconds = targets_to_world(act, root.root_pos, root.root_rot, terrain)
+    pos, rot, bits, seconds = targets_to_world(act, root.root_pos, root.root_rot, _slope)
     final = masks[:, -1]
     assert torch.equal(bits, final)
     assert torch.allclose(seconds, mm.time_offsets[:, -1])

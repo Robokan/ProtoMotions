@@ -20,14 +20,19 @@ Basic Training Command
    python protomotions/train_agent.py \
        --robot-name smpl \
        --simulator isaacgym \
-       --experiment-path examples/experiments/mimic/mlp.py \
+       --experiment-path examples/experiments/mimic/mlp_no_contact.py \
        --experiment-name smpl_amass_flat \
        --motion-file /path/to/amass_train.pt \
        --num-envs 8192 \
        --batch-size 8192 \
        --ngpu 4
 
-This trains an MLP policy on flat terrain.
+This trains an MLP policy on flat terrain. The command uses
+``mimic/mlp_no_contact.py`` rather than ``mimic/mlp.py`` because IsaacGym's GPU
+pipeline reports one combined force per body, so it cannot run a recipe that
+declares contact bodies. The two recipes are otherwise identical (see
+`Disable Contact Rewards`_ below). On IsaacLab, run ``mimic/mlp.py`` with
+``--simulator isaaclab`` to keep the foot-contact reward.
 
 Training on Complex Terrain
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -39,13 +44,16 @@ For robust locomotion on uneven terrain:
    python protomotions/train_agent.py \
        --robot-name smpl \
        --simulator isaacgym \
-       --experiment-path examples/experiments/mimic/mlp_complex_terrain.py \
+       --experiment-path examples/experiments/mimic/mlp_complex_terrain_no_contact.py \
        --experiment-name smpl_amass_terrain \
        --motion-file /path/to/amass_train.pt \
        --num-envs 8192 \
        --batch-size 8192 \
        --ngpu 4
 
+As above, the ``_no_contact`` recipe is the one IsaacGym can run;
+``mimic/mlp_complex_terrain.py`` is the same recipe with the foot-contact
+reward, for IsaacLab.
 
 Expected Training Time
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -59,22 +67,21 @@ Key Metrics to Monitor
 
 With ``--use-wandb``, track these metrics:
 
-* **Eval/gt_err**: Position tracking error (lower is better). This is unbiased - 
-  evaluates all motions equally.
-* **Eval/success_rate**: Fraction of motions completed without falling.
-* **Train/episode_reward**: Training reward. May fluctuate due to prioritized 
-  sampling focusing on harder motions.
-* **Train/clip_frac**: Fraction of policy updates clipped by PPO. Keep this under 
-  ~0.3 for stable training. If consistently higher, consider lowering the learning rate.
-* **Train/actor_grad_norm** and **Train/critic_grad_norm**: Monitor these to ensure 
-  gradients are not exploding. Sudden spikes may indicate issues with your changes 
-  or reward configuration.
+* ``eval/gt_error/mean``: Position tracking error (lower is better).
+  The evaluator averages each evaluated trial's scored frames, then averages
+  those trial means equally.
+* ``eval/success_rate``: Fraction of evaluated trials passing the configured
+  failure rules. The mimic MLP recipe uses a position-error threshold.
+* ``info/episode_reward``: Training reward, affected by prioritized sampling.
+* ``actor/clip_frac``: Fraction of samples whose PPO probability ratio is clipped.
+* ``actor/grad_norm_before_clip`` and ``critic/grad_norm_before_clip``: Gradient
+  magnitudes before clipping; sudden spikes can help diagnose unstable updates.
 
 .. note::
 
-   If ``Train/episode_reward`` drops, it can mean that the evaluator 
-   re-weighted motions (ref. mimic_evaluator.py) and training is now focusing on harder cases. Check 
-   ``Eval/gt_err`` for unbiased metric, where each motion is evaluated fully once.
+   Evaluation metrics cover only scored frames. Trials may stop scoring after
+   an any-frame failure; a lower tracking error alone does not imply a better
+   policy. Compare it with ``eval/success_rate`` and ``eval/num_evaluated``.
 
 .. tip::
 
@@ -85,12 +92,14 @@ With ``--use-wandb``, track these metrics:
 Experiment Configurations
 -------------------------
 
-The ``mlp.py`` experiment defines:
+The ``mlp.py`` experiment defines the following (``mlp_no_contact.py`` is the
+same recipe without the ``contact_match_rew`` reward and with no contact bodies
+declared on the robot):
 
 **Environment Config:**
 
 * 1000 step episodes
-* Early termination on large tracking error (>0.5 rad max joint error)
+* Early termination when any body is more than 0.5 m from its reference position
 * Bootstrap on episode end for value estimation
 
 **Reward Components:**
@@ -124,13 +133,30 @@ More mini-epochs can improve sample efficiency:
 Disable Contact Rewards
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-For purely motion imitation (DeepMimic) rewards:
+For purely motion imitation (DeepMimic) rewards, run the recipe without the
+foot-contact reward. ``examples/experiments/mimic/mlp_no_contact.py`` is
+``mlp.py`` with the ``contact_match_rew`` entry deleted from
+``reward_components`` and no contact bodies declared on the robot;
+``mlp_complex_terrain_no_contact.py`` does the same for the terrain recipe. To
+do this to a recipe of your own, copy it and delete the entry. That is the
+supported route.
+
+A reward cannot be switched off from the command line. A weight of zero is
+refused (``RewardMeta.weight must be a finite nonzero float; delete the
+component instead of weighting it 0``), and the weight is not a
+``static_params`` key, so ``...static_params.weight=0.0`` is refused as an
+unknown path before the environment is built. What ``--overrides`` can do is
+re-weight a reward through its ``meta`` block with a nonzero value. This
+example raises the body-position tracking weight from 0.5 to 0.6 and works
+with every recipe on this page:
 
 .. code-block:: bash
 
-   --overrides "env.reward_config.contact_match_rew.weight=0.0" \
+   --overrides "env.reward_components.gt_rew.meta.weight=0.6"
 
-(yes, such string-based overrides will work with the factory method rewards)
+The path must name a reward the recipe actually has. ``contact_match_rew``
+exists only in ``mlp.py`` and ``mlp_complex_terrain.py``, so re-weighting it
+under a ``_no_contact`` recipe is refused as an unknown key.
 
 Visualizing Motions
 -------------------
@@ -195,4 +221,3 @@ Next Steps
 * :doc:`retargeting_pyroki` - Retarget these motions to robots like G1
 * :doc:`domain_randomization` - Add domain randomization for sim2sim
 * :doc:`../../concepts/abstractions` - Understand the underlying architecture
-

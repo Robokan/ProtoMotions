@@ -12,25 +12,26 @@ builders clamp positions to ±2x the arena border and velocities to ±50 m/s).
 import torch
 from torch import Tensor
 
+from protomotions.envs.context_views import EnvContext
 from protomotions.utils import rotations
 
 
 def compute_battle_task_obs(
-    root_pos: Tensor,
-    root_rot: Tensor,
-    opp_root_pos: Tensor,
-    opp_root_rot: Tensor,
-    opp_root_vel: Tensor,
-    opp_root_ang_vel: Tensor,
-    opp_key_body_pos: Tensor,
-    opp_key_body_vel: Tensor,
-    health: Tensor,
-    opp_health: Tensor,
-    downed: Tensor,
-    opp_downed: Tensor,
-    round_time_left: Tensor,
-    arena_center: Tensor,
-    arena_half_size: float,
+    root_pos: Tensor = EnvContext.current.root_pos,
+    root_rot: Tensor = EnvContext.current.root_rot,
+    opp_root_pos: Tensor = EnvContext.battle.opp_root_pos,
+    opp_root_rot: Tensor = EnvContext.battle.opp_root_rot,
+    opp_root_vel: Tensor = EnvContext.battle.opp_root_vel,
+    opp_root_ang_vel: Tensor = EnvContext.battle.opp_root_ang_vel,
+    opp_key_body_pos: Tensor = EnvContext.battle.opp_key_body_pos,
+    opp_key_body_vel: Tensor = EnvContext.battle.opp_key_body_vel,
+    health: Tensor = EnvContext.battle.health,
+    opp_health: Tensor = EnvContext.battle.opp_health,
+    downed: Tensor = EnvContext.battle.downed,
+    opp_downed: Tensor = EnvContext.battle.opp_downed,
+    round_time_left: Tensor = EnvContext.battle.round_time_left,
+    arena_center: Tensor = EnvContext.battle.arena_center,
+    arena_half_size: float = EnvContext.battle.arena_half_size,
     pos_clamp: float = 14.0,
     vel_clamp: float = 50.0,
 ) -> Tensor:

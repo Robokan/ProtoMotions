@@ -25,7 +25,9 @@ cd "$REPO"
 EXP="${EXP:-soma_battle_league}"
 MODE="${MODE:-ladder}"
 MATCHES="${MATCHES:-32}"
-RESOLVED="results/$EXP/resolved_configs_inference.pt"
+# The league run directory: the tournament derives the inference view from
+# its resolved_configs.json bundle (and the experiment_config.py beside it).
+RESOLVED="results/$EXP"
 
 case "$MODE" in
 ladder)

@@ -22,6 +22,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -30,6 +31,36 @@ from protomotions.agents.league.elo import elo_update
 from protomotions.agents.league.pfsp import DRAW_WEIGHT
 
 log = logging.getLogger(__name__)
+
+
+def load_battle_inference_view(spec, cli_args):
+    """The league run's inference view: the training bundle (run directory or
+    ``resolved_configs.json``), then the framework inference defaults and the
+    recipe's ``apply_inference_overrides`` (``experiment_config.py`` beside the
+    bundle; a run directory without it gets the defaults only, with a
+    warning). Returns ``(view, run_dir)``."""
+    from protomotions.utils.experiment_configs import (
+        BUNDLE_FILENAME,
+        load_experiment_configs,
+    )
+    from protomotions.utils.inference_utils import (
+        derive_inference_configs,
+        recipe_hooks,
+    )
+
+    path = Path(spec)
+    bundle = path / BUNDLE_FILENAME if path.is_dir() else path
+    if not bundle.exists():
+        raise FileNotFoundError(f"Missing resolved configs bundle: {bundle}")
+    run_dir = bundle.parent
+    training = load_experiment_configs(bundle)
+    try:
+        hooks = recipe_hooks(run_dir, None)
+    except FileNotFoundError as err:
+        log.warning("%s: deriving the inference view without the recipe hook", err)
+        hooks = []
+    return derive_inference_configs(training, cli_args, {}, hooks), run_dir
+
 
 
 @dataclass
@@ -195,7 +226,7 @@ class BattleTournament:
             opp_rows = torch.arange(n, 2 * n, device=self.device)
             use_b = torch.full((n,), foreign, dtype=torch.bool, device=self.device)
             env.simulator.set_active_morphology(opp_rows, use_b)
-            env.inner_env.battle_control.set_opponent_family(
+            env.inner_env.set_opponent_family(
                 torch.arange(n, device=self.device), use_b.long()
             )
             env.inner_env.refresh_default_reset_state()
@@ -355,7 +386,13 @@ class BattleTournament:
                 )
             if step % 30 == 0:
                 ctx = inner.context
-                b = ctx.battle
+                b = SimpleNamespace(
+                    **{
+                        k.split(".", 1)[1]: ctx[k]
+                        for k in ("battle.opp_root_pos", "battle.health",
+                                  "battle.hit_energy_dealt", "battle.downed")
+                    }
+                )
                 root = inner.simulator.get_root_state().root_pos
                 dist = float(torch.norm(root[0, :2] - b.opp_root_pos[0, :2]))
                 task = obs.get("task_obs")

@@ -17,7 +17,7 @@ Run inside the training container (host networking, so the port is reachable
 at http://localhost:PORT on the box)::
 
     python protomotions/battle_record_server.py \\
-        --resolved-configs results/soma_battle_league_v3/resolved_configs_inference.pt \\
+        --resolved-configs results/soma_battle_league_v3 \\
         --port 8080
 
 Then open http://localhost:8080 in a browser on the box.
@@ -41,7 +41,8 @@ def create_parser():
     p.add_argument(
         "--resolved-configs",
         required=True,
-        help="Path to the league run's resolved_configs_inference.pt",
+        help="The league run directory (or its resolved_configs.json "
+        "bundle); the inference view is derived from it",
     )
     p.add_argument(
         "--run-dir",
@@ -73,14 +74,18 @@ from protomotions.utils.simulator_imports import import_simulator_before_torch  
 
 AppLauncher = import_simulator_before_torch(args.simulator)
 
-import torch  # noqa: E402
 from lightning.fabric import Fabric  # noqa: E402
 
 from protomotions.utils.fabric_config import FabricConfig  # noqa: E402
 from protomotions.utils.hydra_replacement import get_class  # noqa: E402
 
 
-RUN_DIR = Path(args.run_dir) if args.run_dir else Path(args.resolved_configs).parent
+_RESOLVED = Path(args.resolved_configs)
+RUN_DIR = (
+    Path(args.run_dir)
+    if args.run_dir
+    else (_RESOLVED if _RESOLVED.is_dir() else _RESOLVED.parent)
+)
 LEAGUE_GLOB = str(RUN_DIR / "lightning_logs" / "*" / "league" / "policy_*.ckpt")
 OUT_DIR = Path(args.out_dir)
 
@@ -243,17 +248,11 @@ def _make_handler(port):
 
 
 def main():
-    resolved_path = Path(args.resolved_configs)
-    assert resolved_path.exists(), f"Missing resolved configs: {resolved_path}"
-    resolved = torch.load(resolved_path, map_location="cpu", weights_only=False)
+    from protomotions.agents.league.tournament import load_battle_inference_view
 
-    robot_config = resolved["robot"]
-    simulator_config = resolved["simulator"]
-    terrain_config = resolved.get("terrain")
-    scene_lib_config = resolved["scene_lib"]
-    motion_lib_config = resolved["motion_lib"]
-    env_config = resolved["env"]
-    agent_config = resolved["agent"]
+    resolved, bundle_dir = load_battle_inference_view(args.resolved_configs, args)
+    simulator_config = resolved.simulator
+    agent_config = resolved.agent
 
     if args.num_envs % 2 != 0:
         raise ValueError("--num-envs must be even (2 envs per match)")
@@ -285,41 +284,13 @@ def main():
         )
         simulator_extra_params["simulation_app"] = app_launcher.app
 
-    from protomotions.simulator.base_simulator.utils import (
-        convert_friction_for_simulator,
-    )
+    from protomotions.utils.component_builder import build_env_from_configs
 
-    terrain_config, simulator_config = convert_friction_for_simulator(
-        terrain_config, simulator_config
-    )
-
-    from protomotions.utils.component_builder import build_all_components
-
-    components = build_all_components(
-        terrain_config=terrain_config,
-        scene_lib_config=scene_lib_config,
-        motion_lib_config=motion_lib_config,
-        simulator_config=simulator_config,
-        robot_config=robot_config,
-        device=fabric.device,
-        save_dir=getattr(env_config, "save_dir", None),
-        **simulator_extra_params,
-    )
-
-    EnvClass = get_class(env_config._target_)
-    env = EnvClass(
-        config=env_config,
-        robot_config=robot_config,
-        device=fabric.device,
-        terrain=components["terrain"],
-        scene_lib=components["scene_lib"],
-        motion_lib=components["motion_lib"],
-        simulator=components["simulator"],
-    )
+    env = build_env_from_configs(resolved, fabric.device, **simulator_extra_params)
 
     AgentClass = get_class(agent_config._target_)
     agent = AgentClass(
-        config=agent_config, env=env, fabric=fabric, root_dir=resolved_path.parent
+        config=agent_config, env=env, fabric=fabric, root_dir=bundle_dir
     )
     agent.setup()
 

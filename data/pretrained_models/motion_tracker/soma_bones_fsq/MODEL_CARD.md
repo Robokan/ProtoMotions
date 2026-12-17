@@ -1,5 +1,17 @@
 # SOMA BONES-SEED FSQ Motion Tracker
 
+## License
+
+Model license: NVIDIA Open Model License
+
+The model weights, checkpoints, serialized model configurations and exported
+models are licensed under the [NVIDIA Open Model License](LICENSE.pdf).
+See [NOTICE.txt](NOTICE.txt) for attribution. Include both files when
+redistributing these artifacts.
+
+ProtoMotions source code remains Apache-2.0. Training datasets and robot assets
+have separate terms; this model license does not grant rights to those materials.
+
 ## Overview
 
 This is a SOMA motion tracker with a finite-scalar-quantization (FSQ) bottleneck.
@@ -25,28 +37,26 @@ SOMA GPC prior.
 - Training simulator: **IsaacLab**.
 - Training method: PPO motion tracking with an FSQ actor bottleneck.
 - Training data: BONES-SEED motion represented with the SOMA skeleton.
-- Training environment: flat terrain with current state, previous actions, and
+- Training environment: flat terrain with maximum-coordinate current state and
   future tracking targets.
 
 ## Inputs and Outputs
 
-The tracker consumes the current SOMA state, previous action, and future target
+The tracker consumes the current SOMA maximum-coordinate state and future target
 poses. Its actor quantizes a latent representation into FSQ codes and decodes
 them into 66 joint actions.
 
 Exact codebook levels, scalar grouping, normalization statistics, target
-horizons, and dimensions are stored in `resolved_configs.pt`.
+horizons, and dimensions are stored in `resolved_configs.json`.
 
 ## Artifacts
 
-- `inference_last.ckpt`: inference-oriented tracker artifact used by the public
+- `inference_last.ckpt`: model-only inference tracker artifact used by the public
   GPC configuration.
-- `last.ckpt`: full training/resume checkpoint.
-- `config.yaml`: concise artifact metadata.
-- `resolved_configs.pt`: serialized training configuration.
-- `resolved_configs_inference.pt`: serialized inference configuration.
-- `resolved_configs.yaml` and `resolved_configs_inference.yaml`: readable
-  configuration sidecars.
+- `experiment_config.py`: the tracker experiment wiring.
+- `config.yaml`: the portable launcher arguments that regenerate the bundle.
+- `resolved_configs.json`: the self-contained v2 runtime configuration bundle.
+- `provenance.json`: checkpoint provenance (sha256, byte count, tensor count).
 
 ## Runtime Support
 

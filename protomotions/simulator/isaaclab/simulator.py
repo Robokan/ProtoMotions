@@ -2,29 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import os
 
 import torch
+import warp as wp
 
 import isaaclab.sim as sim_utils
 
 log = logging.getLogger(__name__)
 from isaaclab.scene import InteractiveScene
 from isaaclab.sim import SimulationContext
+from isaaclab_physx.physics import PhysxCfg
 from isaaclab.markers import VisualizationMarkers as IsaacLabVisualizationMarkers
 from isaaclab.markers import VisualizationMarkersCfg as IsaacLabVisualizationMarkersCfg
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
-
-try:
-    # Isaac Lab 3: PhysX config moved out of isaaclab.sim
-    from isaaclab_physx.physics import PhysxCfg
-
-    _SIM_PHYSX_KW = "physics"
-    _ISAACLAB_W_LAST = True  # Lab 3 uses xyzw
-except ImportError:
-    from isaaclab.sim import PhysxCfg
-
-    _SIM_PHYSX_KW = "physx"
-    _ISAACLAB_W_LAST = False  # Lab 2.x uses wxyz
 
 from protomotions.components.terrains.terrain import Terrain
 from protomotions.components.scene_lib import (
@@ -34,11 +25,13 @@ from protomotions.components.scene_lib import (
     SphereSceneObject,
     CylinderSceneObject,
 )
-import os
 from pathlib import Path
 import numpy as np
 from typing import Dict, List, Any, Optional, Tuple
 from protomotions.simulator.isaaclab.utils.scene import SceneCfg
+from protomotions.simulator.isaaclab.utils.actuator_groups import (
+    build_isaaclab_joint_name_map,
+)
 from protomotions.simulator.isaaclab.config import (
     IsaacLabSimulatorConfig,
     ProtoMotionsIsaacLabMarkers,
@@ -46,7 +39,12 @@ from protomotions.simulator.isaaclab.config import (
 from protomotions.simulator.isaaclab.utils.collision_baking import (
     ensure_baked_collision_usd,
 )
-from protomotions.simulator.base_simulator.simulator import Simulator
+from protomotions.simulator.isaaclab.utils.materials import set_material_friction
+from protomotions.simulator.base_simulator.simulator import (
+    Simulator,
+    convert_linear_velocity_reference,
+)
+from protomotions.simulator.base_simulator.utils import get_friction_bucket_count
 from protomotions.simulator.base_simulator.config import (
     MarkerState,
     VisualizationMarkerConfig,
@@ -60,6 +58,55 @@ from protomotions.simulator.base_simulator.simulator_state import (
     ObjectState,
     ResetState,
 )
+
+
+def _force_sequential_cloning() -> None:
+    """Make IsaacLab assign scene ``i``'s object to env ``i`` instead of drawing at random.
+
+    This gives the exact mapping only when every scene has one object. Each object
+    slot is spawned as its own group, and IsaacLab 3 enumerates combinations of the
+    groups' prototypes with the last group varying fastest, so with two objects per
+    scene env ``i`` gets combination ``(i // N, i % N)`` for ``N`` scenes: the last
+    slot is right, but every earlier slot holds scene 0's object in every env. That
+    is still better than the random default, which scrambles every slot.
+
+    IsaacLab 3 picks which spawn prototype each env receives via a pluggable strategy,
+    and the default is ``random`` -- uniform sampling WITH REPLACEMENT. IsaacLab 2 used a
+    plain round-robin, which for one-prototype-per-env is the identity map ProtoMotions
+    relies on: env i must receive scene i's furniture, because env i is tracking the motion
+    authored against it. Under the random default the furniture is scrambled -- several envs
+    get the same mesh and others get none -- while positions, physics properties and the
+    motion are still applied per env index. The result looks like a plausible scene
+    containing the wrong object, and nothing warns.
+
+    ``InteractiveScene`` builds its own ``CloneCfg`` and offers no injection point. Patching
+    ``CloneCfg`` does not work either: ``configclass`` turns the default into a
+    ``default_factory`` closure captured at class-creation time, so neither the class
+    attribute nor the field default is consulted afterwards. What ``InteractiveScene`` does
+    do is call ``cloner.ReplicateSession(...)`` by module-attribute lookup at call time --
+    so wrapping that class is the one hook that takes effect.
+    """
+    try:
+        import isaaclab.cloner as _cloner
+        from isaaclab.cloner.cloner_strategies import sequential
+    except ImportError:  # pragma: no cover - older IsaacLab has no pluggable strategy
+        return
+
+    session_cls = _cloner.ReplicateSession
+    if getattr(session_cls, "_protomotions_sequential", False):
+        return
+
+    class _SequentialReplicateSession(session_cls):
+        _protomotions_sequential = True
+
+        def __init__(self, *args, **kwargs):
+            kwargs["clone_strategy"] = sequential
+            super().__init__(*args, **kwargs)
+
+    _cloner.ReplicateSession = _SequentialReplicateSession
+    log.info(
+        "Forced IsaacLab clone strategy to 'sequential' (IsaacLab 3 defaults to 'random')."
+    )
 
 
 def _guard_se2keyboard_del(cls) -> None:
@@ -86,6 +133,9 @@ def _guard_se2keyboard_del(cls) -> None:
 
     cls.__del__ = _safe_del
     cls._protomotions_del_guarded = True
+
+
+_NEWTON_BACKENDS = ("newton", "newton_mjwarp")
 
 
 class IsaacLabSimulator(Simulator):
@@ -115,15 +165,12 @@ class IsaacLabSimulator(Simulator):
             simulation_app (Any): The simulation application instance.
             scene_lib (SceneLib): Scene library (always provided, can be empty).
         """
-        # Lab 3 switched the public quat convention from wxyz to xyzw.
-        # Must be set before Simulator.__init__ builds StateConversion, and it
-        # must be set UNCONDITIONALLY to the RUNNING stack's convention: the
-        # config may be a frozen pickle from a run trained on the OTHER stack
-        # (e.g. a Lab 3-trained checkpoint opened in a Lab 2 viewer). The old
-        # code only forced True for Lab 3, so a pickled True leaked through on
-        # Lab 2 and every root quaternion was written xyzw into a wxyz sim --
-        # 180-degree flips, robots spawning upside down.
-        config.w_last = _ISAACLAB_W_LAST
+        # Isaac Lab 3 is xyzw. Force it UNCONDITIONALLY: the config may be a
+        # frozen pickle from a run trained on Isaac Lab 2 (wxyz), and a pickled
+        # w_last=False would write every root quaternion in the wrong order --
+        # 180-degree flips, robots spawning upside down. Must be set before
+        # Simulator.__init__ builds StateConversion.
+        config.w_last = True
 
         super().__init__(
             config=config,
@@ -138,15 +185,14 @@ class IsaacLabSimulator(Simulator):
         sim_kwargs = {
             "device": str(device),
             "dt": 1.0 / self.config.sim.fps,
-            "render_interval": self.config.sim.decimation,
+            "render_interval": self.decimation,
         }
-        physics_backend = getattr(self.config, "physics_backend", "physx")
-        if physics_backend in ("newton", "newton_mjwarp"):
-            if not _ISAACLAB_W_LAST:
-                raise RuntimeError(
-                    "Isaac Lab Newton backend requires Isaac Lab 3 "
-                    "(use .venv-isaacsim6)."
-                )
+        # Fork: Isaac Lab 3 can run Newton (MJWarp) instead of PhysX
+        # (IsaacLabSimulatorConfig.physics_backend / --physics newton).
+        self._newton_backend = (
+            getattr(self.config, "physics_backend", "physx") in _NEWTON_BACKENDS
+        )
+        if self._newton_backend:
             # Official Lab 3 switch: SimulationCfg(physics=NewtonCfg()).
             # ProtoMotions terrain is a trimesh plane; MuJoCo contact gen
             # rejects that mesh. Newton's own pipeline handles it.
@@ -198,7 +244,7 @@ class IsaacLabSimulator(Simulator):
                 f"njmax={njmax}/world)"
             )
         else:
-            sim_kwargs[_SIM_PHYSX_KW] = PhysxCfg(
+            sim_kwargs["physics"] = PhysxCfg(
                 solver_type=self.config.sim.physx.solver_type,
                 max_position_iteration_count=self.config.sim.physx.num_position_iterations,
                 max_velocity_iteration_count=self.config.sim.physx.num_velocity_iterations,
@@ -207,13 +253,14 @@ class IsaacLabSimulator(Simulator):
                 gpu_found_lost_pairs_capacity=self.config.sim.physx.gpu_found_lost_pairs_capacity,
                 gpu_found_lost_aggregate_pairs_capacity=self.config.sim.physx.gpu_found_lost_aggregate_pairs_capacity,
                 gpu_max_rigid_patch_count=self.config.sim.physx.gpu_max_rigid_patch_count,
+                gpu_collision_stack_size=self.config.sim.physx.gpu_collision_stack_size,
             )
             log.info("Isaac Lab physics backend: PhysX")
         # Lab 3 Kit viewport needs an explicit visualizer + camera. Without
         # this the window opens but looks at an empty default view.
-        # Headless Kit has no omni.kit.viewport — skip or SimulationContext
+        # Headless Kit has no omni.kit.viewport -- skip or SimulationContext
         # raises during visualizer init.
-        if _ISAACLAB_W_LAST and not self.headless:
+        if not self.headless:
             try:
                 from isaaclab_visualizers.kit import KitVisualizerCfg
 
@@ -231,18 +278,22 @@ class IsaacLabSimulator(Simulator):
         self._sim = SimulationContext(sim_cfg)
         self._sim.set_camera_view([2.5, 0.0, 4.0], [0.0, 0.0, 2.0])
 
-        if _ISAACLAB_W_LAST and not self.headless:
+        # PerspectiveViewer imports Replicator, which is optional in headless mode.
+        if not self.headless:
             import omni.kit.app
 
-            omni.kit.app.get_app().get_extension_manager().set_extension_enabled_immediate(
-                "omni.replicator.core", True
-            )
+            self._perspective_view_failed = False
+            ext_mgr = omni.kit.app.get_app().get_extension_manager()
+            ext_mgr.set_extension_enabled_immediate("omni.replicator.core", True)
 
-        # Scene construction below needs _proj_config before _init_projectiles runs
+        # Scene construction below needs _proj_config before _init_projectiles runs.
         self._resolve_proj_config()
 
         scene_cfg = self._get_scene_cfg()
 
+        # IsaacLab 3 defaults to a RANDOM clone strategy that scrambles which furniture
+        # each env receives; force sequential so env i gets scene i's object.
+        _force_sequential_cloning()
         self._scene = InteractiveScene(scene_cfg)
         if not self.headless:
             self._setup_keyboard()
@@ -255,25 +306,10 @@ class IsaacLabSimulator(Simulator):
         are set. Completes scene setup and resets simulation.
         """
         self._robot = self._scene["robot"]
-        # Build a mapping from body name to contact sensor (if it exists)
-        self._contact_sensor_map = {}
-        for body_name in self._body_names:
-            if f"contact_sensor_{body_name}" in self._scene.keys():
-                self._contact_sensor_map[body_name] = self._scene[
-                    f"contact_sensor_{body_name}"
-                ]
-
         self._object = []
-        self._object_contact_sensor = []
         if self.scene_lib.num_scenes() > 0:
             for obj_idx in range(self.scene_lib.num_objects_per_scene):
                 self._object.append(self._scene[f"object_{obj_idx}"])
-                if f"object_{obj_idx}_contact_sensor" in self._scene.keys():
-                    self._object_contact_sensor.append(
-                        self._scene[f"object_{obj_idx}_contact_sensor"]
-                    )
-                else:
-                    self._object_contact_sensor.append(None)
         # Retrieve projectile rigid objects from scene
         self._projectile_objects = []
         for proj_idx in range(self._proj_config.num_projectiles):
@@ -283,9 +319,14 @@ class IsaacLabSimulator(Simulator):
             self._build_markers(self._visualization_markers)
         self._sim.reset()
         # Lab 3 fabric/Kit does not show articulations until state is flushed
-        # and kinematics are forwarded. Lab 2 forward() is a no-op-safe extra.
+        # and kinematics are forwarded.
         self._scene.write_data_to_sim()
         self._sim.forward()
+        if self.contacts_enabled:
+            if self._newton_backend:
+                self._create_newton_contact_sensors()
+            else:
+                self._create_contact_matrix_view()
         self._setup_room_randomizers()
 
         if os.environ.get("PROTOMOTIONS_DEBUG_ACTUATORS"):
@@ -305,7 +346,8 @@ class IsaacLabSimulator(Simulator):
                 if t is None:
                     print(f"[actuator-probe] {label}: attribute {attr} MISSING")
                     continue
-                row = torch.as_tensor(t)[0].flatten()
+                t = t if torch.is_tensor(t) else wp.to_torch(t)
+                row = t[0].flatten()
                 pairs = ", ".join(
                     f"{n}={row[i].item():.4g}" for i, n in enumerate(names[:4])
                 )
@@ -316,7 +358,7 @@ class IsaacLabSimulator(Simulator):
             # nothing if the TARGETS never reach the solver -- the legs then
             # flop under gravity while every config still reads 40/5.
             try:
-                default = self._robot.data.default_joint_pos.clone()
+                default = wp.to_torch(self._robot.data.default_joint_pos).clone()
                 self._robot.set_joint_position_target(default)
                 self._scene.write_data_to_sim()
                 for _ in range(60):
@@ -324,7 +366,7 @@ class IsaacLabSimulator(Simulator):
                     self._scene.update(self._sim.get_physics_dt())
                     self._robot.set_joint_position_target(default)
                     self._scene.write_data_to_sim()
-                err = (self._robot.data.joint_pos - default).abs()
+                err = (wp.to_torch(self._robot.data.joint_pos) - default).abs()
                 verdict = (
                     "TRACKING" if err.mean() < 0.15
                     else "NOT TRACKING -- targets are not reaching the solver"
@@ -333,10 +375,65 @@ class IsaacLabSimulator(Simulator):
                       f"target| = {err.mean():.4f} rad, max = {err.max():.4f} rad "
                       f"({verdict})", flush=True)
                 print(f"[actuator-probe] applied_torque: "
-                      f"mean |tau| = {self._robot.data.applied_torque.abs().mean():.4f} "
+                      f"mean |tau| = {wp.to_torch(self._robot.data.applied_torque).abs().mean():.4f} "
                       f"Nm (zero means no actuation)", flush=True)
             except Exception as exc:  # probe must never break a real run
                 print(f"[actuator-probe] hold test failed: {exc!r}", flush=True)
+
+    def _create_contact_matrix_view(self) -> None:
+        """Create one current-only PhysX view with explicit per-environment pairs."""
+        from isaaclab_physx.physics import PhysxManager
+        from protomotions.simulator.isaaclab.utils.contact_matrix import (
+            contact_view_patterns,
+        )
+        from protomotions.simulator.isaaclab.utils.usd_body_paths import (
+            resolve_body_prim_paths,
+        )
+
+        spawn = self._scene.cfg.robot.spawn
+        # A MultiAssetSpawnerCfg (opponent-variant USD) has no usd_path of its
+        # own; its variants share the base USD's prim layout.
+        usd_path = getattr(spawn, "usd_path", None) or spawn.assets_cfg[0].usd_path
+        body_paths = resolve_body_prim_paths(usd_path, self._body_names)
+        sources, filters = contact_view_patterns(
+            self.contact_layout, body_paths, self._scene.env_prim_paths
+        )
+        self._contact_matrix_view = (
+            PhysxManager.get_physics_sim_view().create_rigid_contact_view(
+                sources, filter_patterns=filters
+            )
+        )
+        actual = (
+            self._contact_matrix_view.sensor_count,
+            self._contact_matrix_view.filter_count,
+        )
+        expected = (len(sources), len(self.contact_layout.partner_index))
+        if actual != expected:
+            raise ValueError(f"PhysX contact view axes {actual} != {expected}")
+
+    def _create_newton_contact_sensors(self) -> None:
+        """Per-body net-force sensors for the Lab 3 Newton backend (fork).
+
+        The PhysX many-to-many contact view does not exist under Newton, so
+        SceneCfg spawns one unfiltered ContactSensor per contact body and
+        _get_simulator_contact_forces folds each body's NET force into the
+        "terrain" partner column (zeros elsewhere). That is the same signal
+        the fork's foot-contact observations consumed before upstream's
+        contact matrix; partner-resolved queries are not available here.
+        """
+        self._contact_sensor_map = {}
+        for body_name in self.contact_layout.body_index:
+            key = f"contact_sensor_{body_name}"
+            if key not in self._scene.keys():
+                raise ValueError(
+                    f"Newton backend: no contact sensor spawned for {body_name!r} "
+                    "(robot.contact_bodies must name it)"
+                )
+            self._contact_sensor_map[body_name] = self._scene[key]
+        log.warning(
+            "Isaac Lab Newton backend: contact matrix reports per-body NET force "
+            "in the 'terrain' column only (no partner resolution)."
+        )
 
     def _get_scene_cfg(self) -> SceneCfg:
         """
@@ -387,9 +484,8 @@ class IsaacLabSimulator(Simulator):
             device=self.device,
             dtype=torch.float,
         )
-        # Identity quaternion in the active Isaac Lab convention.
-        # Lab 2 is wxyz (index 3); Lab 3 is xyzw (index 6).
-        initial_obj_pos[..., 6 if _ISAACLAB_W_LAST else 3] = 1.0
+        # Set identity quaternions (xyzw format for IsaacLab 3)
+        initial_obj_pos[..., 6] = 1.0  # w=1 for identity quaternion
 
         # Build object configurations for IsaacLab
         objects_cfgs = []
@@ -417,12 +513,10 @@ class IsaacLabSimulator(Simulator):
 
                 # Handle different object types
                 if isinstance(obj, MeshSceneObject):
-                    main_dir_path = (
-                        f"{os.path.dirname(os.path.abspath(__file__))}/../../../"
-                    )
-                    asset_path = Path(
-                        os.path.join(main_dir_path, obj.object_path)
-                    ).resolve()
+                    asset_path = Path(obj.object_path).expanduser()
+                    if not asset_path.is_absolute():
+                        asset_path = Path(__file__).resolve().parents[3] / asset_path
+                    asset_path = asset_path.resolve()
                     mass_props = self._mass_props_from_options(object_options)
 
                     # Pre-bake collision approximation into the USD asset
@@ -622,7 +716,9 @@ class IsaacLabSimulator(Simulator):
             on_press=self._prev_camera_env,
         )
 
-    def _register_custom_user_interface_keys(self, handlers: Dict[str, callable]) -> None:
+    def _register_custom_user_interface_keys(
+        self, handlers: Dict[str, callable]
+    ) -> None:
         for key_name, handler in handlers.items():
             self.user_interface.register_key(
                 key_name,
@@ -660,8 +756,7 @@ class IsaacLabSimulator(Simulator):
                 )
         except Exception as e:
             raise RuntimeError(
-                f"Failed to register IsaacLab key '{key_name}' "
-                f"as '{callback_key}'"
+                f"Failed to register IsaacLab key '{key_name}' " f"as '{callback_key}'"
             ) from e
 
     @staticmethod
@@ -709,142 +804,161 @@ class IsaacLabSimulator(Simulator):
 
     def _apply_domain_randomization_if_needed(self) -> None:
         all_env_ids = torch.arange(self.config.num_envs, dtype=torch.int)
+        if self._newton_backend:
+            # Fork: the Lab 3 Newton backend has no PhysX material/COM view.
+            # Default friction and friction/COM randomization are skipped;
+            # body-mass randomization uses the backend-agnostic articulation API.
+            for term in ("friction", "center_of_mass"):
+                if (
+                    self._domain_randomization is not None
+                    and term in self._domain_randomization
+                ):
+                    log.warning(
+                        "Skipping %s domain randomization: no PhysX view "
+                        "(Isaac Lab Newton backend).",
+                        term,
+                    )
+            self._apply_body_mass_randomization()
+            self._apply_scene_object_properties_after_spawn(all_env_ids)
+            return
+        materials = wp.to_torch(self._robot.root_view.get_material_properties()).clone()
+        set_material_friction(
+            materials,
+            static_friction=self.config.default_robot_friction,
+            dynamic_friction=self.config.default_robot_friction,
+        )
+
         if (
             self._domain_randomization is not None
             and "friction" in self._domain_randomization
         ):
-            if not hasattr(self._robot, "root_physx_view"):
-                log.warning(
-                    "Skipping friction domain randomization: no PhysX view "
-                    "(Isaac Lab Newton backend)."
+            # Adapted from IsaacLab 3.0 isaaclab.envs.mdp.events.randomize_rigid_body_material
+            num_shapes_per_body = []
+            for link_path in self._robot.root_view.link_paths[0]:
+                link_view = self._robot._physics_sim_view.create_rigid_body_view(
+                    link_path
                 )
-            else:
-                self._apply_physx_friction_randomization()
+                num_shapes_per_body.append(link_view.max_shapes)
+            # ensure the parsing is correct
+            num_shapes = sum(num_shapes_per_body)
+            expected_shapes = self._robot.root_view.max_shapes
+            if num_shapes != expected_shapes:
+                raise ValueError(
+                    "Randomization term 'randomize_rigid_body_material' failed to parse the number of shapes per body."
+                    f" Expected total shapes: {expected_shapes}, but got: {num_shapes}."
+                )
+
+            body_names = [
+                self.robot_config.kinematic_info.body_names[
+                    self._domain_randomization["friction"]["body_indices"][idx]
+                ]
+                for idx in range(
+                    len(self._domain_randomization["friction"]["body_indices"])
+                )
+            ]
+            isaaclab_body_ids, _ = self._robot.find_bodies(
+                body_names, preserve_order=True
+            )
+            friction_dr = self._domain_randomization["friction"]
+            num_buckets = get_friction_bucket_count(friction_dr)
+            static_friction = friction_dr.get("static_friction")
+            dynamic_friction = friction_dr.get("dynamic_friction")
+            restitution = friction_dr.get("restitution")
+            for idx in range(
+                len(self._domain_randomization["friction"]["body_indices"])
+            ):
+                # bodies may span multiple "shapes" in the physx view, so we need to assign the materials to the correct shapes
+                start_idx = sum(num_shapes_per_body[: isaaclab_body_ids[idx]])
+                end_idx = start_idx + num_shapes_per_body[isaaclab_body_ids[idx]]
+
+                if num_buckets == 0:
+                    continue
+                bucket_ids = torch.randint(0, num_buckets, (self.num_envs,))
+                static_values = (
+                    static_friction[bucket_ids, idx].unsqueeze(-1)
+                    if static_friction is not None
+                    else None
+                )
+                dynamic_values = (
+                    dynamic_friction[bucket_ids, idx].unsqueeze(-1)
+                    if dynamic_friction is not None
+                    else None
+                )
+                # assign the new materials
+                # material samples are of shape: num_env_ids x total_num_shapes x 3
+                if static_values is not None:
+                    set_material_friction(
+                        materials[:, start_idx:end_idx],
+                        static_friction=static_values,
+                        dynamic_friction=dynamic_values,
+                    )
+                elif dynamic_values is not None:
+                    materials[:, start_idx:end_idx, 1] = dynamic_values
+                if restitution is not None:
+                    materials[:, start_idx:end_idx, 2] = restitution[
+                        bucket_ids, idx
+                    ].unsqueeze(-1)
+
+        self._robot.root_view.set_material_properties(
+            wp.from_torch(materials, dtype=wp.float32),
+            wp.from_torch(all_env_ids, dtype=wp.int32),
+        )
 
         if (
             self._domain_randomization is not None
             and "center_of_mass" in self._domain_randomization
         ):
-            if not hasattr(self._robot, "root_physx_view"):
-                log.warning(
-                    "Skipping COM domain randomization: no PhysX view "
-                    "(Isaac Lab Newton backend)."
-                )
-            else:
-                self._apply_physx_com_randomization(all_env_ids)
+            # get the current com of the bodies (num_assets, num_bodies)
+            coms = wp.to_torch(self._robot.root_view.get_coms()).clone()
 
+            # Randomize the com in range
+            coms[
+                :, self._domain_randomization["center_of_mass"]["body_indices"], :3
+            ] += self._domain_randomization["center_of_mass"]["com"].to(coms.device)
+
+            # Use the articulation API so cached COM offsets are invalidated.
+            # Root link/COM velocity conversion depends on these offsets.
+            self._robot.set_coms_index(
+                coms=coms.to(self.device),
+                env_ids=all_env_ids.to(self.device),
+            )
+
+        self._apply_body_mass_randomization()
         self._apply_scene_object_properties_after_spawn(all_env_ids)
 
-    def _apply_physx_friction_randomization(self) -> None:
-        # Adapted from https://github.com/isaac-sim/IsaacLab/blob/be083bf1f70466e1d41bf9ffdc405bb89394e92c/source/isaaclab/isaaclab/envs/mdp/events.py#L203
-        all_env_ids = torch.arange(self.config.num_envs, dtype=torch.int)
-        num_shapes_per_body = []
-        for link_path in self._robot.root_physx_view.link_paths[0]:
-            link_physx_view = self._robot._physics_sim_view.create_rigid_body_view(
-                link_path
-            )
-            num_shapes_per_body.append(link_physx_view.max_shapes)
-        # ensure the parsing is correct
-        num_shapes = sum(num_shapes_per_body)
-        expected_shapes = self._robot.root_physx_view.max_shapes
-        if num_shapes != expected_shapes:
-            raise ValueError(
-                "Randomization term 'randomize_rigid_body_material' failed to parse the number of shapes per body."
-                f" Expected total shapes: {expected_shapes}, but got: {num_shapes}."
-            )
-
-        materials = self._as_torch(
-            self._robot.root_physx_view.get_material_properties()
-        )
-        body_names = [
-            self.robot_config.kinematic_info.body_names[
-                self._domain_randomization["friction"]["body_indices"][idx]
-            ]
-            for idx in range(
-                len(self._domain_randomization["friction"]["body_indices"])
-            )
-        ]
-        isaaclab_body_ids, _ = self._robot.find_bodies(
-            body_names, preserve_order=True
-        )
-        for idx in range(
-            len(self._domain_randomization["friction"]["body_indices"])
+    def _apply_body_mass_randomization(self) -> None:
+        if (
+            self._domain_randomization is not None
+            and "body_mass" in self._domain_randomization
         ):
-            # bodies may span multiple "shapes" in the physx view, so we need to assign the materials to the correct shapes
-            start_idx = sum(num_shapes_per_body[: isaaclab_body_ids[idx]])
-            end_idx = start_idx + num_shapes_per_body[isaaclab_body_ids[idx]]
-
-            num_buckets = self._domain_randomization["friction"][
-                "static_friction"
-            ].shape[0]
-            bucket_ids = torch.randint(0, num_buckets, (self.num_envs,))
-            # assign the new materials
-            # material samples are of shape: num_env_ids x total_num_shapes x 3
-            materials[:, start_idx:end_idx, 0] = self._domain_randomization[
-                "friction"
-            ]["static_friction"][bucket_ids, idx].unsqueeze(-1)
-            materials[:, start_idx:end_idx, 1] = self._domain_randomization[
-                "friction"
-            ]["dynamic_friction"][bucket_ids, idx].unsqueeze(-1)
-            materials[:, start_idx:end_idx, 2] = self._domain_randomization[
-                "friction"
-            ]["restitution"][bucket_ids, idx].unsqueeze(-1)
-        self._write_physx_view(
-            self._robot.root_physx_view.set_material_properties,
-            materials,
-            all_env_ids,
-        )
-
-    @staticmethod
-    def _write_physx_view(write_fn, data: torch.Tensor, indices: torch.Tensor):
-        """Write to a physics-tensors view across Lab 2 and Lab 3.
-
-        Lab 3's physics-tensors frontend is WARP-based: handed a torch tensor
-        it calls wp.types.type_ctype(tensor.dtype) and dies with
-        "issubclass() arg 1 must be a class", because a torch dtype is not a
-        ctypes class. Lab 2's frontend takes torch directly. Try torch first,
-        fall back to warp arrays.
-        """
-        try:
-            write_fn(data, indices=indices)
-        except TypeError:
-            import warp as wp
-
-            write_fn(
-                wp.from_torch(data.contiguous()),
-                indices=wp.from_torch(indices.contiguous().to(torch.int32)),
+            body_mass = self._domain_randomization["body_mass"]
+            body_names = [
+                self.robot_config.kinematic_info.body_names[body_idx]
+                for body_idx in body_mass["body_indices"]
+            ]
+            isaaclab_body_ids, _ = self._robot.find_bodies(
+                body_names, preserve_order=True
+            )
+            body_ids = torch.tensor(
+                isaaclab_body_ids, dtype=torch.int32, device=self.device
+            )
+            env_ids = torch.arange(self.num_envs, dtype=torch.int32, device=self.device)
+            num_buckets = body_mass["mass"].shape[0]
+            bucket_ids = torch.randint(
+                0, num_buckets, (self.num_envs,), device=self.device
+            )
+            masses = body_mass["mass"].to(self.device)[bucket_ids]
+            self._robot.set_masses_index(
+                masses=masses, body_ids=body_ids, env_ids=env_ids
             )
 
-    @staticmethod
-    def _read_physx_view(data) -> torch.Tensor:
-        """Read from a physics-tensors view as torch, across Lab 2 and Lab 3.
-
-        The mirror image of _write_physx_view: Lab 3's WARP-based frontend
-        hands back a wp.array, so .clone() and tensor indexing die with
-        "\'array\' object has no attribute \'clone\'". Lab 2 returns torch
-        directly.
-        """
-        if isinstance(data, torch.Tensor):
-            return data
-        try:
-            import warp as wp
-
-            if isinstance(data, wp.array):
-                return wp.to_torch(data)
-        except ImportError:
-            pass
-        return torch.as_tensor(data)
-
-    def _apply_physx_com_randomization(self, all_env_ids: torch.Tensor) -> None:
-        coms = self._read_physx_view(
-            self._robot.root_physx_view.get_coms()
-        ).clone()
-        coms[
-            :, self._domain_randomization["center_of_mass"]["body_indices"], :3
-        ] += self._domain_randomization["center_of_mass"]["com"].to(coms.device)
-        self._write_physx_view(
-            self._robot.root_physx_view.set_coms, coms, all_env_ids
-        )
+            default_mass = self._robot.data.default_mass.torch
+            default_inertia = self._robot.data.default_inertia.torch
+            ratios = masses / default_mass[env_ids[:, None], body_ids]
+            inertias = default_inertia[env_ids[:, None], body_ids] * ratios[..., None]
+            self._robot.set_inertias_index(
+                inertias=inertias, body_ids=body_ids, env_ids=env_ids
+            )
 
     def _apply_scene_object_properties_after_spawn(
         self, all_env_ids: torch.Tensor
@@ -868,9 +982,7 @@ class IsaacLabSimulator(Simulator):
         for obj_idx, object_view in enumerate(self._object):
             materials = None
             coms = (
-                self._read_physx_view(
-                    object_view.root_physx_view.get_coms()
-                ).clone()
+                wp.to_torch(object_view.root_view.get_coms()).clone()
                 if apply_center_of_mass
                 else None
             )
@@ -882,7 +994,7 @@ class IsaacLabSimulator(Simulator):
                 if material_kwargs:
                     if materials is None:
                         materials = (
-                            object_view.root_physx_view.get_material_properties()
+                            wp.to_torch(object_view.root_view.get_material_properties())
                             .clone()
                             .to("cpu")
                         )
@@ -908,11 +1020,15 @@ class IsaacLabSimulator(Simulator):
                     coms[env_id, 0, :3] = center_of_mass
 
             if materials is not None:
-                object_view.root_physx_view.set_material_properties(
-                    materials, indices=all_env_ids
+                object_view.root_view.set_material_properties(
+                    wp.from_torch(materials, dtype=wp.float32),
+                    wp.from_torch(all_env_ids, dtype=wp.int32),
                 )
             if apply_center_of_mass:
-                object_view.root_physx_view.set_coms(coms, all_env_ids)
+                object_view.root_view.set_coms(
+                    wp.from_torch(coms, dtype=wp.float32),
+                    wp.from_torch(all_env_ids, dtype=wp.int32),
+                )
 
     # =====================================================
     # Group 3: Simulation Steps & State Management
@@ -933,6 +1049,34 @@ class IsaacLabSimulator(Simulator):
             ):
                 self._sim.render()
             self._scene.update(dt=self._sim.get_physics_dt())
+
+    def flush_contact_cache(self) -> None:
+        """Move every env out of contact and simulate one physics substep there.
+
+        PhysX remembers each link/ground contact from the last simulated
+        substep, and writing a new root pose and joint state does not clear
+        that memory. After evaluation every env is written back to its saved
+        pre-evaluation state; a robot that was still walking when evaluation
+        ended is teleported into its saved mid-stride pose, and the first
+        substep can resolve the old contacts against the new pose and launch
+        it. Teleporting away alone is not enough: PhysX only drops a contact
+        after simulating a substep in which the bodies no longer touch. So every
+        robot goes 50 m underground and its scene objects 20 m further down,
+        one substep runs there, and the caller then overwrites all robot and
+        object state, so these poses never reach training.
+
+        Measured with the real evaluator at 8192 envs: an Agile tracker had 47
+        launches among 177,564 robots still walking when evaluation ended
+        (link speeds up to 4.5e15 m/s, occasionally a non-finite velocity that
+        crashed the run) and 0 of 177,386 with the flush; the G1 bones-deploy
+        tracker had 4 of 57,758 (up to 63 m/s) and 0 of 57,955 with it. The
+        flush costs about 0.1 s per evaluation.
+        """
+        self._move_all_envs_out_of_contact(hide_z=-50.0, object_drop=20.0)
+        self._scene.write_data_to_sim()
+        self._sim.step(render=False)
+        self._scene.update(dt=self._sim.get_physics_dt())
+        self._invalidate_state_cache()
 
     # -----------------------------------------------------------------
     # Euler<->rotvec adapter for MJCF 3-hinge triplets (see
@@ -1059,8 +1203,6 @@ class IsaacLabSimulator(Simulator):
 
     def _apply_simulator_pd_targets(self, pd_targets: torch.Tensor) -> None:
         """Applies PD position targets using IsaacLab's internal PD controller."""
-        # Lab 3 Warp kernels need __cuda_array_interface__, which torch
-        # refuses on Variables that still require grad.
         pd_targets = self._dof_euler_to_rotvec(pd_targets)
         self._robot.set_joint_position_target(pd_targets.detach(), joint_ids=None)
 
@@ -1082,20 +1224,33 @@ class IsaacLabSimulator(Simulator):
             new_object_states (ObjectState): The new object state.
             env_ids (torch.Tensor): Specific environment IDs to update.
         """
-        init_root_state = torch.cat(
-            [
-                new_states.root_pos,
-                new_states.root_rot,
-                new_states.root_vel,
-                new_states.root_ang_vel,
-            ],
-            dim=-1,
-        ).detach()
-        self._robot.write_root_state_to_sim(init_root_state, env_ids)
-        dof_pos = self._dof_euler_to_rotvec(new_states.dof_pos)
-        dof_vel = self._dof_vel_euler_to_omega(
-            new_states.dof_vel, new_states.dof_pos
+        from protomotions.utils.rotations import quat_rotate
+
+        # The pinned IsaacLab link-velocity writer updates its cache with COM
+        # velocity but sends the unconverted link velocity to PhysX. Convert
+        # explicitly and use the COM writer (also correct on newer IsaacLab).
+        # Write pose first: the velocity writer uses it to refresh link caches.
+        com_b = wp.to_torch(self._robot.data.body_com_pos_b)[:, 0]
+        if env_ids is not None:
+            com_b = com_b[env_ids]
+        com_w = quat_rotate(new_states.root_rot, com_b, w_last=True)
+        com_velocity = convert_linear_velocity_reference(
+            new_states.root_vel,
+            new_states.root_ang_vel,
+            torch.zeros_like(com_w),
+            com_w,
         )
+        self._robot.write_root_link_pose_to_sim_index(
+            root_pose=torch.cat((new_states.root_pos, new_states.root_rot), dim=-1),
+            env_ids=env_ids,
+        )
+        self._robot.write_root_com_velocity_to_sim_index(
+            root_velocity=torch.cat((com_velocity, new_states.root_ang_vel), dim=-1),
+            env_ids=env_ids,
+        )
+        # rotvec-parametrized D6 triplets (fork adapter; no-op unless enabled)
+        dof_pos = self._dof_euler_to_rotvec(new_states.dof_pos)
+        dof_vel = self._dof_vel_euler_to_omega(new_states.dof_vel, new_states.dof_pos)
         self._robot.set_joint_position_target(
             dof_pos.detach(), joint_ids=None, env_ids=env_ids
         )
@@ -1116,19 +1271,10 @@ class IsaacLabSimulator(Simulator):
                 self._object[object_idx].write_root_state_to_sim(
                     init_object_root_state[:, object_idx], env_ids
                 )
-        # Push written state into PhysX/USD so the Kit viewport can see it.
+        # Push written state into the sim so the Kit viewport can see it.
         # Kinematic playback never calls sim.step(), so this flush is required.
         self._scene.write_data_to_sim()
         self._sim.forward()
-
-    @staticmethod
-    def _as_torch(value):
-        """Clone a sim data buffer as a torch tensor (Lab 3 returns Warp)."""
-        if torch.is_tensor(value):
-            return value.clone()
-        import warp as wp
-
-        return wp.to_torch(value).clone()
 
     # =====================================================
     # Group 4: State Getters
@@ -1140,42 +1286,52 @@ class IsaacLabSimulator(Simulator):
         Returns:
             SimBodyOrdering: An object containing the body names and DOF names.
         """
-        if _ISAACLAB_W_LAST:
-            from protomotions.simulator.isaaclab.utils.actuator_groups import (
-                build_isaaclab_joint_name_map,
-            )
+        joint_names = build_isaaclab_joint_name_map(self.robot_config.kinematic_info)
+        try:
+            semantic_joint_names = [
+                joint_names.backend_to_semantic[name]
+                for name in self._robot.joint_names
+            ]
+        except KeyError as error:
+            raise ValueError(
+                f"Unexpected IsaacLab joint name: {error.args[0]}"
+            ) from error
 
-            joint_names = build_isaaclab_joint_name_map(
-                self.robot_config.kinematic_info
-            )
-            try:
-                semantic_joint_names = [
-                    joint_names.backend_to_semantic[name]
-                    for name in self._robot.joint_names
-                ]
-            except KeyError as error:
-                raise ValueError(
-                    f"Unexpected IsaacLab joint name: {error.args[0]}"
-                ) from error
-            return SimBodyOrdering(
-                body_names=self._robot.body_names,
-                dof_names=semantic_joint_names,
-            )
         return SimBodyOrdering(
-            body_names=self._robot.data.body_names,
-            dof_names=self._robot.data.joint_names,
+            body_names=self._robot.body_names,
+            dof_names=semantic_joint_names,
         )
+
+    def get_net_body_contact_forces(self) -> torch.Tensor:
+        """Per-body NET contact force [num_envs, num_bodies, 3], common order,
+        world frame, N; zeros for bodies outside ``robot.contact_bodies``.
+
+        Unlike the partner-resolved ``get_contact_forces`` matrix this sums
+        every contact on a body, including another env's robot (battle
+        partners live in two envs). Raises when no contact bodies are declared.
+        """
+        from protomotions.simulator.isaaclab.multi_robot_simulator import (
+            isaaclab_net_body_contact_forces,
+        )
+
+        return isaaclab_net_body_contact_forces(self)
 
     def get_body_masses(self) -> torch.Tensor:
         """Per-body masses [num_envs, num_bodies] in COMMON body ordering."""
-        masses = self._robot.data.default_mass.to(self.device)
+        masses = wp.to_torch(self._robot.data.default_mass).to(self.device)
         return masses[:, self.data_conversion.body_convert_to_common]
 
     def _get_simulator_bodies_state(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> RobotState:
         """
-        Retrieve the state (positions, rotations, velocities) of all simulation bodies.
+        Retrieve link-origin body velocities in world axes without another shift.
+
+        IsaacLab 12.0.0 / IsaacSim 6.0.0.1 / PhysX was measured with a rotating
+        two-link fixture at dt=0.001: raw body_lin_vel_w is COM-referenced for
+        root and child (pose-derivative errors 0.232 and 0.271 m/s), while
+        body_link_lin_vel_w is already origin-referenced (below 0.0024 and
+        0.0012 m/s). Applying a second COM shift would corrupt these reads.
 
         Parameters:
             env_ids (Optional[torch.Tensor]): Restrict state retrieval to specific environments if provided.
@@ -1183,10 +1339,15 @@ class IsaacLabSimulator(Simulator):
         Returns:
             RobotState: The state of the bodies.
         """
-        isaacsim_bodies_positions = self._as_torch(self._robot.data.body_pos_w)
-        isaacsim_bodies_rotations = self._as_torch(self._robot.data.body_quat_w)
-        isaacsim_bodies_velocities = self._as_torch(self._robot.data.body_lin_vel_w)
-        isaacsim_bodies_ang_velocities = self._as_torch(self._robot.data.body_ang_vel_w)
+        isaacsim_bodies_positions = wp.to_torch(self._robot.data.body_pos_w).clone()
+        isaacsim_bodies_rotations = wp.to_torch(self._robot.data.body_quat_w).clone()
+        # Declared reference: link origin for every body; no conversion.
+        isaacsim_bodies_velocities = wp.to_torch(
+            self._robot.data.body_link_lin_vel_w
+        ).clone()
+        isaacsim_bodies_ang_velocities = wp.to_torch(
+            self._robot.data.body_ang_vel_w
+        ).clone()
 
         isaacsim_bodies_positions = isaacsim_bodies_positions.view(
             self.num_envs, self._num_bodies, 3
@@ -1225,7 +1386,7 @@ class IsaacLabSimulator(Simulator):
         Returns:
             torch.Tensor: The DOF forces.
         """
-        isaacsim_dof_forces = self._robot.data.applied_torque.clone()
+        isaacsim_dof_forces = wp.to_torch(self._robot.data.applied_torque).clone()
         if env_ids is not None:
             isaacsim_dof_forces = isaacsim_dof_forces[env_ids]
         return RobotState(
@@ -1244,16 +1405,14 @@ class IsaacLabSimulator(Simulator):
         Returns:
             RobotState: The DOF state.
         """
-        isaacsim_dof_pos = self._robot.data.joint_pos.clone()
-        isaacsim_dof_vel = self._robot.data.joint_vel.clone()
+        isaacsim_dof_pos = wp.to_torch(self._robot.data.joint_pos).clone()
+        isaacsim_dof_vel = wp.to_torch(self._robot.data.joint_vel).clone()
         if env_ids is not None:
             isaacsim_dof_pos = isaacsim_dof_pos[env_ids]
             isaacsim_dof_vel = isaacsim_dof_vel[env_ids]
         # rotvec-parametrized D6 triplets -> framework euler convention
         euler_pos = self._dof_rotvec_to_euler(isaacsim_dof_pos)
-        isaacsim_dof_vel = self._dof_vel_omega_to_euler(
-            isaacsim_dof_vel, euler_pos
-        )
+        isaacsim_dof_vel = self._dof_vel_omega_to_euler(isaacsim_dof_vel, euler_pos)
         return RobotState(
             dof_pos=euler_pos,
             dof_vel=isaacsim_dof_vel,
@@ -1271,88 +1430,45 @@ class IsaacLabSimulator(Simulator):
                                               in IsaacLab's DOF ordering.
         """
         # Extract limits from the robot data
-        dof_limits = self._robot.data.joint_pos_limits.clone()
+        dof_limits = wp.to_torch(self._robot.data.joint_pos_limits).clone()
         # IsaacLab stores limits as [num_envs, num_dofs, 2], we take from first env
         return dof_limits[0, :, 0].to(self.device), dof_limits[0, :, 1].to(self.device)
 
-    def _get_simulator_bodies_contact_buf(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> RobotState:
-        """
-        Retrieve the contact force buffer for simulation bodies in sim body order.
-
-        Parameters:
-            env_ids (Optional[torch.Tensor]): Specific environments to query.
-
-        Returns:
-            RobotState: Robot state containing contact forces in simulator body order.
-        """
-        # Get simulator body ordering
-        sim_body_names = self._robot.data.body_names
-        num_bodies = len(sim_body_names)
-
-        # Pre-allocate tensor for contact forces (initialized to zeros)
-        rigid_body_contact_forces = torch.zeros(
-            self.num_envs, num_bodies, 3, device=self.device
-        )
-
-        # Fill in contact forces for bodies that have sensors
-        for body_idx, body_name in enumerate(sim_body_names):
-            if body_name in self._contact_sensor_map:
-                contact_sensor = self._contact_sensor_map[body_name]
-                # net_forces_w has shape [num_envs, 1, 3], extract the single body dimension
-                rigid_body_contact_forces[:, body_idx, :] = (
-                    contact_sensor.data.net_forces_w.clone()[:, 0, :]
-                )
-
-        if env_ids is not None:
-            rigid_body_contact_forces = rigid_body_contact_forces[env_ids]
-        return RobotState(
-            rigid_body_contact_forces=rigid_body_contact_forces,
-            state_conversion=StateConversion.SIMULATOR,
-        )
-
-    def _get_simulator_object_contact_buf(
-        self,
-        env_ids: Optional[torch.Tensor] = None,
-    ) -> ObjectState:
-        """
-        Retrieve the contact buffer for simulation objects.
-
-        Parameters:
-            env_ids (Optional[torch.Tensor]): Specific environments to query.
-
-        Returns:
-            torch.Tensor: The object contact buffer.
-        """
-        if self.scene_lib.num_scenes() > 0:
-            object_forces = []
-            for obj_idx in range(self.scene_lib.num_objects_per_scene):
-                if self._object_contact_sensor[obj_idx] is not None:
-                    object_forces.append(
-                        self._object_contact_sensor[obj_idx].data.force_matrix_w.clone()
-                    )
-                else:
-                    object_forces.append(
-                        torch.zeros(
-                            self.num_envs,
-                            1,
-                            1,
-                            3,
-                            device=self.device,
-                            dtype=torch.float,
-                        )
-                    )
-            if env_ids is not None:
-                object_forces = object_forces[env_ids]
-            return torch.cat(object_forces, dim=1)
-        else:
-            return_tensor = torch.zeros(
-                self.num_envs, 1, 1, 3, device=self.device, dtype=torch.float
+    def _get_simulator_contact_forces(self) -> torch.Tensor:
+        if self._newton_backend:
+            return self._get_newton_net_contact_forces()
+        # The native view contains environment-major, common-order source links.
+        # It reports impulse/dt: use physics dt, not the decimated control dt.
+        forces = wp.to_torch(
+            self._contact_matrix_view.get_contact_force_matrix(
+                dt=self._sim.get_physics_dt()
             )
-            if env_ids is not None:
-                return_tensor = return_tensor[env_ids]
-            return return_tensor
+        )
+        return forces.reshape(
+            self.num_envs,
+            len(self.contact_layout.body_index),
+            len(self.contact_layout.partner_index),
+            3,
+        ).clone()
+
+    def _get_newton_net_contact_forces(self) -> torch.Tensor:
+        """Per-body NET force in the "terrain" column (Lab 3 Newton fallback)."""
+        layout = self.contact_layout
+        forces = torch.zeros(
+            self.num_envs,
+            len(layout.body_index),
+            len(layout.partner_index),
+            3,
+            device=self.device,
+        )
+        column = layout.partner_index.get("terrain")
+        if column is None:
+            return forces
+        for body_name, row in layout.body_index.items():
+            net = self._contact_sensor_map[body_name].data.net_forces_w
+            net = net if torch.is_tensor(net) else wp.to_torch(net)
+            forces[:, row, column] = net[:, 0, :].to(self.device)
+        return forces
 
     def _get_simulator_root_state(
         self, env_ids: Optional[torch.Tensor] = None
@@ -1366,10 +1482,10 @@ class IsaacLabSimulator(Simulator):
         Returns:
             RootOnlyState: The robot's root state.
         """
-        isaacsim_root_pos = self._as_torch(self._robot.data.root_pos_w)
-        isaacsim_root_rot = self._as_torch(self._robot.data.root_quat_w)
-        isaacsim_root_vel = self._as_torch(self._robot.data.root_lin_vel_w)
-        isaacsim_root_ang_vel = self._as_torch(self._robot.data.root_ang_vel_w)
+        isaacsim_root_pos = wp.to_torch(self._robot.data.root_pos_w).clone()
+        isaacsim_root_rot = wp.to_torch(self._robot.data.root_quat_w).clone()
+        isaacsim_root_vel = wp.to_torch(self._robot.data.root_link_lin_vel_w).clone()
+        isaacsim_root_ang_vel = wp.to_torch(self._robot.data.root_ang_vel_w).clone()
         if env_ids is not None:
             isaacsim_root_pos = isaacsim_root_pos[env_ids]
             isaacsim_root_rot = isaacsim_root_rot[env_ids]
@@ -1400,11 +1516,17 @@ class IsaacLabSimulator(Simulator):
         isaacsim_root_vel = []
         isaacsim_root_ang_vel = []
         for obj_idx in range(len(self._object)):
-            isaacsim_root_pos.append(self._object[obj_idx].data.root_pos_w.clone())
-            isaacsim_root_rot.append(self._object[obj_idx].data.root_quat_w.clone())
-            isaacsim_root_vel.append(self._object[obj_idx].data.root_lin_vel_w.clone())
+            isaacsim_root_pos.append(
+                wp.to_torch(self._object[obj_idx].data.root_pos_w).clone()
+            )
+            isaacsim_root_rot.append(
+                wp.to_torch(self._object[obj_idx].data.root_quat_w).clone()
+            )
+            isaacsim_root_vel.append(
+                wp.to_torch(self._object[obj_idx].data.root_lin_vel_w).clone()
+            )
             isaacsim_root_ang_vel.append(
-                self._object[obj_idx].data.root_ang_vel_w.clone()
+                wp.to_torch(self._object[obj_idx].data.root_ang_vel_w).clone()
             )
         isaacsim_root_pos = torch.stack(isaacsim_root_pos, dim=1)
         isaacsim_root_rot = torch.stack(isaacsim_root_rot, dim=1)
@@ -1430,7 +1552,7 @@ class IsaacLabSimulator(Simulator):
         Returns:
             int: Number of actors per environment.
         """
-        root_pos = self._robot.data.root_pos_w
+        root_pos = wp.to_torch(self._robot.data.root_pos_w)
         return root_pos.shape[0] // self.num_envs
 
     # =====================================================
@@ -1443,12 +1565,23 @@ class IsaacLabSimulator(Simulator):
         angular_velocity: torch.Tensor,
         env_ids: torch.Tensor,
     ) -> None:
-        """Apply velocity impulse to robot root by adding to current velocities."""
-        current_vel = self._robot.data.root_vel_w[env_ids]
-        new_vel = current_vel.clone()
-        new_vel[:, :3] += linear_velocity
+        """Add world-axis deltas to the root's origin and angular velocities."""
+        from protomotions.utils.rotations import quat_rotate
+
+        root_rot = wp.to_torch(self._robot.data.root_quat_w)[env_ids]
+        com_b = wp.to_torch(self._robot.data.body_com_pos_b)[env_ids, 0]
+        com_w = quat_rotate(root_rot, com_b, w_last=True)
+        new_vel = wp.to_torch(self._robot.data.root_com_vel_w)[env_ids].clone()
+        new_vel[:, :3] += convert_linear_velocity_reference(
+            linear_velocity,
+            angular_velocity,
+            torch.zeros_like(com_w),
+            com_w,
+        )
         new_vel[:, 3:6] += angular_velocity
-        self._robot.write_root_velocity_to_sim(new_vel, env_ids=env_ids)
+        self._robot.write_root_com_velocity_to_sim_index(
+            root_velocity=new_vel, env_ids=env_ids
+        )
 
     # =====================================================
     # Projectile Implementation
@@ -1459,11 +1592,10 @@ class IsaacLabSimulator(Simulator):
         pos_list = []
         rot_list = []
         for pid in range(n_proj):
-            state = self._projectile_objects[pid].data.root_state_w
+            state = wp.to_torch(self._projectile_objects[pid].data.root_state_w)
             pos_list.append(state[:, 0:3])
-            rot_wxyz = state[:, 3:7]
-            rot_xyzw = torch.cat([rot_wxyz[:, 1:4], rot_wxyz[:, 0:1]], dim=-1)
-            rot_list.append(rot_xyzw)
+            # IsaacLab 3 uses xyzw natively — no conversion needed
+            rot_list.append(state[:, 3:7])
         return torch.stack(pos_list, dim=1), torch.stack(rot_list, dim=1)
 
     def _create_projectiles(self, config: ProjectileConfig) -> None:
@@ -1481,30 +1613,34 @@ class IsaacLabSimulator(Simulator):
         env_ids: torch.Tensor,
     ) -> None:
         """Set root state for specific projectiles via per-object write API."""
-        # IsaacLab uses wxyz quaternion format
-        rot_wxyz = rotations_xyzw[:, [3, 0, 1, 2]]
-
+        # IsaacLab 3 uses xyzw natively — no conversion needed
+        # Keep hidden projectiles in distinct world-space slots. A throw has
+        # z > hide_z and therefore keeps its requested position.
+        positions = positions.clone()
+        hidden_mask = positions[:, 2] <= self._proj_config.hide_z
+        if hidden_mask.any():
+            hidden_env_offsets = env_ids[hidden_mask].to(positions.dtype)
+            positions[hidden_mask, 0] = hidden_env_offsets
+            positions[hidden_mask, 1] = hidden_env_offsets
         for pid in proj_indices.unique():
             mask = proj_indices == pid
             eids = env_ids[mask]
             state = torch.cat(
                 [
                     positions[mask],
-                    rot_wxyz[mask],
+                    rotations_xyzw[mask],
                     velocities[mask],
                     ang_velocities[mask],
                 ],
                 dim=-1,
             )
             obj = self._projectile_objects[pid.item()]
-            # Lab 3's Newton RigidObject.write_root_state_to_sim is broken: it
-            # forwards positionally into write_root_link_pose_to_sim_index,
-            # which is keyword-only, so the composite call raises TypeError.
-            # Drive the index variants directly when they exist.
-            if hasattr(obj, "write_root_pose_to_sim_index"):
-                obj.write_root_pose_to_sim_index(
-                    root_pose=state[:, :7], env_ids=eids
-                )
+            if self._newton_backend and hasattr(obj, "write_root_pose_to_sim_index"):
+                # Lab 3's Newton RigidObject.write_root_state_to_sim forwards
+                # positionally into the keyword-only
+                # write_root_link_pose_to_sim_index and raises TypeError; drive
+                # the index variants directly.
+                obj.write_root_pose_to_sim_index(root_pose=state[:, :7], env_ids=eids)
                 obj.write_root_velocity_to_sim_index(
                     root_velocity=state[:, 7:], env_ids=eids
                 )
@@ -1625,7 +1761,7 @@ class IsaacLabSimulator(Simulator):
                 if self.keyboard_interface is not None:
                     log.info("IsaacLab keyboard attached on retry; hotkeys live.")
 
-        if not self.headless and not getattr(self, "_perspective_view_failed", False):
+        if not self.headless and not self._perspective_view_failed:
             try:
                 if not hasattr(self, "_perspective_view"):
                     from protomotions.simulator.isaaclab.utils.perspective_viewer import (
@@ -1707,7 +1843,6 @@ class IsaacLabSimulator(Simulator):
         new_cam_pos, new_cam_target = orbit
         self._perspective_view.set_camera_view(new_cam_pos, new_cam_target)
         self._cam_prev_char_pos = char_root_pos
-        self._cam_prev_char_pos[:] = char_root_pos
 
     def _write_viewport_to_file(self, file_name: str) -> None:
         """
@@ -1741,8 +1876,12 @@ class IsaacLabSimulator(Simulator):
         if getattr(self, "_rec_annotator", None) is None:
             import omni.replicator.core as rep
 
+            view = getattr(self, "_perspective_view", None)
+            camera_path = (
+                view._camera_prim_path() if view is not None else "/OmniverseKit_Persp"
+            )
             self._rec_render_product = rep.create.render_product(
-                "/OmniverseKit_Persp", resolution
+                camera_path, resolution
             )
             self._rec_annotator = rep.AnnotatorRegistry.get_annotator("rgb")
             self._rec_annotator.attach(self._rec_render_product)

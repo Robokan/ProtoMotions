@@ -5,16 +5,21 @@
 **A GPU-Accelerated Framework for Simulated Humanoids**
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE.md)
-[![Documentation](https://img.shields.io/badge/docs-online-green.svg)](https://protomotions.github.io/)
+[![Documentation](https://img.shields.io/badge/docs-online-green.svg)](https://nvlabs.github.io/ProtoMotions/)
 
-[![Newton](https://img.shields.io/badge/Newton-e7a737c-brightgreen.svg)](https://github.com/newton-physics/newton/commit/e7a737c)
-[![IsaacLab](https://img.shields.io/badge/IsaacLab-2.3.0-blue.svg)](https://github.com/isaac-sim/IsaacLab/releases/tag/v2.3.0)
+[![Newton](https://img.shields.io/badge/Newton-1.0.0-brightgreen.svg)](https://pypi.org/project/newton/1.0.0/)
+[![IsaacLab](https://img.shields.io/badge/IsaacLab-3.0-blue.svg)](https://github.com/isaac-sim/IsaacLab/commit/4ecd0b036da19ff6ad2bb4d621f886b63e9f6db8)
 [![IsaacGym](https://img.shields.io/badge/IsaacGym-Preview_4-blue.svg)](https://developer.nvidia.com/isaac-gym)
-[![Genesis](https://img.shields.io/badge/Genesis-untested-lightgrey.svg)](https://github.com/Genesis-Embodied-AI/Genesis)
 [![MuJoCo](https://img.shields.io/badge/MuJoCo-3.0+-orange.svg)](https://github.com/google-deepmind/mujoco)
-[![DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/NVlabs/ProtoMotions) (unverified AI generation)
 
 </div>
+
+---
+
+## 📰 News
+
+- **Oct 28, 2026: Metatron is released.** Metatron is our generative whole-body policy for the Unitree G1: one network that handles motion tracking, steering, path following, reaching for sparse body goals, scene interaction and getting back up after a fall. Read the [**paper**](https://research.nvidia.com/labs/par/projects/metatron/assets/metatron-paper.pdf?v=de2411a21822) and the [**project page**](https://research.nvidia.com/labs/par/projects/metatron/), try it in your browser with the [**interactive demo**](https://nvlabs.github.io/ProtoMotions/demos/metatron/), race six of them in [**G1 Racer**](https://nvlabs.github.io/ProtoMotions/demos/g1-racer/), download the weights and the native package from [**Hugging Face**](https://huggingface.co/nvidia/Metatron-v1) with `python scripts/download_metatron.py`, or train your own with the [**Metatron G1 student guide**](https://nvlabs.github.io/ProtoMotions/user_guide/metatron_student.html).
+- **Oct 28, 2026: `main` received a major refactor.** The environment is now a short list of explicit step phases over modular state owners and task control components, with checked boundaries between them, so a change in one place cannot silently break another. Experiments use a cleaner [**configuration system**](https://nvlabs.github.io/ProtoMotions/user_guide/configuration.html) and a declarative way of [**authoring observations, rewards and terminations**](https://nvlabs.github.io/ProtoMotions/concepts/environment_context.html) as pure tensor kernels bound to named context paths. Sensors are declared once per channel, each with [**measurement noise and a state-estimation stage**](https://nvlabs.github.io/ProtoMotions/tutorials/workflows/domain_randomization.html#privileged-clean-and-noisy-sources), which gives domain randomization and sim-to-real transfer a principled footing. Saved configurations from earlier versions must be regenerated, and the Genesis backend has been removed; the [**changelog**](https://nvlabs.github.io/ProtoMotions/changelog.html) has the full list.
 
 ---
 
@@ -26,61 +31,67 @@
 
 Also check out **[MimicKit](https://github.com/xbpeng/MimicKit/tree/main)**, our sibling repository for a lightweight framework for motion imitation learning.
 
-<table>
-<tr>
-<td align="center"><img src="data/static/vault.gif" height="180"/></td>
-<td align="center"><img src="data/static/g1_tracker.gif" height="180"/></td>
-<td align="center"><img src="data/static/soma_regen.gif" height="180"/></td>
-</tr>
-<tr>
-<td align="center"><img src="data/static/wineglass.gif" height="180"/></td>
-<td align="center"><img src="data/static/real_robot.gif" height="180"/></td>
-<td align="center"><img src="data/static/real_robot_3.gif" height="180"/></td>
-</tr>
-</table>
-
 ---
 
 ## What You Can Do with ProtoMotions3
 
-### 🏃 Large-Scale Motion Learning
+### 🎭 Generative Policies
 
-Train your fully physically simulated character to learn motion skills from the entire public [**AMASS**](https://amass.is.tue.mpg.de/) human animation dataset (**40+ hours**) within **12 hours** on 4 A100s.
+Train a generative policy that chooses its own "move" to finish a task instead of following one reference clip. [**MaskedMimic**](https://research.nvidia.com/labs/par/maskedmimic/) learns a single policy that completes a motion from partial goals such as a few target bodies, a path or objects in the scene. The GPC recipe trains a reusable discrete latent prior and then adapts it to new tasks with small PEFT adapters; see the [**GPC and PEFT guide**](https://nvlabs.github.io/ProtoMotions/user_guide/gpc.html). Our released Unitree G1 policy, [**Metatron**](https://research.nvidia.com/labs/par/projects/metatron/), is trained this way: a MaskedMimic-style student distilled from a motion-tracking teacher, whose learned prior turns tracking, steering, body-goal, scene and recovery goals into whole-body motion. Run it in the [**browser demo**](https://nvlabs.github.io/ProtoMotions/demos/metatron/), race it in [**G1 Racer**](https://nvlabs.github.io/ProtoMotions/demos/g1-racer/), download the weights from [**Hugging Face**](https://huggingface.co/nvidia/Metatron-v1), or follow the [**Metatron G1 student guide**](https://nvlabs.github.io/ProtoMotions/user_guide/metatron_student.html) to train your own.
+
+<table align="center">
+<tr>
+<td align="center"><img src="data/static/gpc_parkour.gif" alt="GPC human-scene interaction" height="200"/></td>
+<td align="center"><img src="data/static/racer.gif" alt="G1 Racer" height="200"/></td>
+</tr>
+<tr>
+<td align="center"><sub>GPC: human-scene interaction</sub></td>
+<td align="center"><sub><a href="https://nvlabs.github.io/ProtoMotions/demos/g1-racer/">G1 Racer</a>: six robots, one batched Metatron policy, in your browser</sub></td>
+</tr>
+<tr>
+<td align="center" colspan="2"><img src="data/static/metatron.gif" alt="Metatron on the real G1" width="640"/></td>
+</tr>
+<tr>
+<td align="center" colspan="2"><sub><a href="https://nvlabs.github.io/ProtoMotions/demos/metatron/">Metatron</a> on the real G1: sitting and standing, whole-body teleoperation, recovery from the ground</sub></td>
+</tr>
+</table>
+
+### 📈 Large-Scale and Scalable Motion Learning
+
+Scale training across GPUs, with each GPU handling a subset of motions. For example, we have trained with **24 A100s** with **13K motions** on each GPU with the [**BONES-SEED**](https://bones.studio/datasets/seed) dataset in [**SOMA**](https://github.com/NVlabs/SOMA-X) skeleton format. Check out [Quick Start](https://nvlabs.github.io/ProtoMotions/getting_started/quickstart.html) and [SEED BVH Data Preparation](https://nvlabs.github.io/ProtoMotions/getting_started/seed_bvh_preparation.html) to play around with the dataset and pre-trained models today.
 
 <p align="center">
-  <img src="data/static/smpl_mlp_094132.gif" alt="SMPL motion 1" height="180">
-  <img src="data/static/smpl_mlp_094428.gif" alt="SMPL motion 2" height="180">
-  <img src="data/static/smpl_mlp_095344.gif" alt="SMPL motion 3" height="180">
-  <img src="data/static/smpl_mlp_095848.gif" alt="SMPL motion 4" height="180">
-  <img src="data/static/smpl_mlp_095746.gif" alt="SMPL motion 5" height="180">
+  <img src="data/static/anatomic_soma_walk.gif" alt="Anatomical SOMA walking with a translucent reference" height="180">
+  <img src="data/static/anatomic_soma_forward_roll.gif" alt="Anatomical SOMA forward safety roll with a translucent reference" height="180">
+  <img src="data/static/anatomic_soma_cartwheel.gif" alt="Anatomical SOMA cartwheel with a translucent reference" height="180">
+  <img src="data/static/anatomic_soma_jump.gif" alt="Anatomical SOMA jumping with a translucent reference" height="180">
 </p>
-
-### 📈 Scalable Multi-GPU Training
-
-Scale training to even larger datasets with each GPU handling a subset of motions. For example, we have trained with **24 A100s** with **13K motions** on each GPU with the [**BONES**](https://huggingface.co/datasets/bones-studio/seed) dataset in [**SOMA**](https://github.com/NVlabs/SOMA-X) skeleton format. Check out [Quick Start](https://protomotions.github.io/getting_started/quickstart.html) and [SEED BVH Data Preparation](https://protomotions.github.io/getting_started/seed_bvh_preparation.html) to play around with the dataset and pre-trained models today.
 
 <p align="center">
-  <img src="data/static/soma_regen_markers.gif" height="180">
-  <img src="data/static/soma_regen_2.gif" height="180">
-  <img src="data/static/soma_regen_3.gif" height="180">
-  <img src="data/static/soma_regen_4.gif" height="180">
-  <img src="data/static/soma_regen_5.gif" height="180">
+  <img src="data/static/anatomic_soma_fall.gif" alt="Anatomical SOMA falling with a translucent reference" height="180">
+  <img src="data/static/anatomic_soma_handstand.gif" alt="Anatomical SOMA handstand with a translucent reference" height="180">
+  <img src="data/static/anatomic_soma_dance.gif" alt="Anatomical SOMA dancing with a translucent reference" height="180">
+  <img src="data/static/anatomic_soma_crouch.gif" alt="Anatomical SOMA crouching with a translucent reference" height="180">
 </p>
+
+The clips show the released anatomical SOMA FSQ tracker on BONES-SEED motions: blue is the simulated character; green is the translucent reference. Recordings use MuJoCo and IsaacLab.
 
 ### 🔄 One-Command Retargeting
 
-Transfer (retarget) the entire [AMASS](https://amass.is.tue.mpg.de/) dataset to your favorite robot with the built-in [**PyRoki**](https://github.com/chungmin99/pyroki)-based optimizer—in one command.
+Transfer (retarget) human motion to your favorite robot with the built-in [**PyRoki**](https://github.com/chungmin99/pyroki)-based optimizer—in one command.
 
 > **Note:** As of v3, we use [PyRoki](https://github.com/chungmin99/pyroki) for retargeting. Earlier versions used [Mink](https://github.com/kevinzakka/mink).
 
 <p align="center">
-  <img src="data/static/retargeting-g1.gif" alt="G1 retargeting" height="280">
+  <a href="data/static/g1_tracker_grid64.mp4"><img src="data/static/g1_tracker_grid64.gif" alt="A fixed-angle camera reveals 64 G1 tracker rollouts spawned in an eight-by-eight grid, moving along their recorded world trajectories with translucent reference motions" width="720"></a>
 </p>
+
+64 distinct G1 tracking examples from [BONES-SEED](https://bones.studio/datasets/seed): walking, jogging, jumping, crawling, acrobatics, dancing, waving, and bending. Each physical IsaacLab rollout and its green reference receive a fixed spawn offset, then retain their recorded world translation as a fixed-angle camera reveals the group. [Full-resolution video](data/static/g1_tracker_grid64.mp4).
 
 ### 🤖 Train Any Robot
 
 Train your robot to perform AMASS motor skills in **12 hours**, by just changing one command argument:  
-`--robot-name=smpl` → `--robot-name=h1_2` and preparing retargeted motions (see [here](https://protomotions.github.io/tutorials/workflows/retargeting_pyroki.html))
+`--robot-name=smpl` → `--robot-name=h1_2` and preparing retargeted motions (see [here](https://nvlabs.github.io/ProtoMotions/tutorials/workflows/retargeting_pyroki.html))
 
 <p align="center">
   <img src="data/static/h1_2_gym.gif" alt="H1_2 AMASS training" height="280">
@@ -196,25 +207,38 @@ python examples/env_kinematic_playback.py \
 
 ### 🔬 Sim2Sim Testing
 
-One-click test (`--simulator=isaacgym` → `--simulator=newton` → `--simulator=mujoco`) of robot control policies on **H1_2** or **G1** in different physics engines (NVIDIA Newton, MuJoCo CPU). Policies shown below only use observations you could actually get from real hardware.
+Run the same policy in **IsaacLab**, **Newton**, or **MuJoCo** by changing `--simulator`. Below, the same released G1 tracker follows matched BONES-SEED jump and dance references in all three backends, synchronized by simulation time. Each panel uses its simulator's native renderer—not Blender.
 
 <p align="center">
-  <img src="data/static/h12-g1-newton-sim2sim.gif" alt="H1_2/G1 sim2sim" height="280">
+  <a href="data/static/g1_sim2sim_native.mp4"><img src="data/static/g1_sim2sim_native.gif" alt="Synchronized G1 jumping and dancing in the native IsaacLab, Newton, and MuJoCo viewers, with the floor visible in each panel" width="832"></a>
 </p>
+
+[Full-resolution comparison](data/static/g1_sim2sim_native.mp4).
 
 ### 🤖 From Sim to Real
 
-Train in simulation, deploy on real hardware. ProtoMotions trains one General Tracking Policy on entire [**BONES-SEED**](https://huggingface.co/datasets/bones-studio/seed) dataset (~142K motions) and transfers directly to the Unitree G1 humanoid robot zero-shot.
+Train in simulation, deploy on real hardware. [**Metatron**](https://research.nvidia.com/labs/par/projects/metatron/) uses one frozen whole-body policy for steering, teleoperation, dynamic tracking, scene interaction, and recovery on the real Unitree G1.
 
 <p align="center">
-  <img src="data/static/g1_deploy_1.gif" alt="G1 deployment 1" height="240">
-  <img src="data/static/g1_deploy_2.gif" alt="G1 deployment 2" height="240">
-  <img src="data/static/real_robot_2.gif" alt="G1 real robot" height="240">
+  <img src="data/static/metatron_hardware_steering.gif" alt="Metatron steering the real G1" height="280">
+  <img src="data/static/metatron_hardware_spin.gif" alt="Metatron tracking a spin on the real G1" height="280">
+  <img src="data/static/metatron_hardware_kitchen.gif" alt="Human-operated Metatron kitchen teleoperation on the real G1" height="280">
+  <img src="data/static/metatron_hardware_recovery.gif" alt="Metatron recovering from the ground on the real G1" height="280">
 </p>
 
-Our deployment pipeline exports a single ONNX model (with observation computation baked in), so deployment frameworks only need to provide raw sensor signals — no need to rewrite obs functions or match training internals. We tested on the Unitree G1 via the brilliant [**RoboJuDo**](https://github.com/HansZ8/RoboJuDo) framework, adding just one policy file with no mandatory changes to RoboJuDo core.
+Real-robot recordings from the [Metatron project page](https://research.nvidia.com/labs/par/projects/metatron/), shown at real-time speed. Kitchen interaction is human-operated teleoperation; safety rigs remain visible where used.
 
-📖 [**Full Deployment Tutorial**](https://protomotions.github.io/tutorials/workflows/g1_deployment.html) — from data preparation to real robot, fully reproducible.
+Start with [**ProtoMotions deployment**](deployment/README.md). The supported ONNX exporter packages observation computation, normalization, policy inference, action processing, and the robot's forward kinematics into the graph, alongside an explicit input/action contract. A robot host supplies sensor readings and task goals rather than reimplementing the policy's observations.
+
+For execution, the **experimental C++20 runtime** provides MuJoCo and Unitree G1 backends, operator controls, a live metrics dashboard, a safety supervisor, and TensorRT policy/FK engine build and qualification tools. See the [**Metatron native deployment guide**](deployment/native/docs/metatron_v1_native.md). This is prototyping reference code, not a supported or physically qualified release artifact; passing simulation checks does not qualify a real robot.
+
+<p align="center">
+  <a href="data/static/deployment_dashboard.png"><img src="data/static/deployment_dashboard.png" alt="ProtoMotions deployment dashboard displaying recorded MuJoCo motion-tracking telemetry" width="832"></a>
+</p>
+
+The [deployment dashboard](deployment/native/docs/metatron_v1_teleop_metrics.md) displays task state, tracking errors, joint diagnostics, and timing. This screenshot shows recorded MuJoCo simulation telemetry, not hardware measurements or a hardware performance claim.
+
+The [**RoboJuDo tracker deployment tutorial**](https://nvlabs.github.io/ProtoMotions/tutorials/workflows/g1_deployment.html) remains available as an alternative integration with an external deployment framework.
 
 ### 🎨 High-Fidelity Rendering
 
@@ -228,7 +252,7 @@ Test your policy in [**IsaacSim 5.0+**](https://developer.nvidia.com/isaac-sim),
 
 With [**Kimodo**](https://research.nvidia.com/labs/sil/projects/kimodo/) (NVIDIA's text-to-motion generation model), generate any motion from a text prompt and use ProtoMotions to train a physics-based policy that performs the motion — for both the SOMA animation character and the Unitree G1 robot. Policies trained this way can be deployed directly on real hardware.
 
-See [Kimodo Data Preparation](https://protomotions.github.io/getting_started/kimodo_preparation.html) for how to convert Kimodo outputs to ProtoMotions format.
+See [Kimodo Data Preparation](https://nvlabs.github.io/ProtoMotions/getting_started/kimodo_preparation.html) for how to convert Kimodo outputs to ProtoMotions format.
 
 <p align="center">
   <img src="data/static/aibm-vaulting.gif" alt="Vaulting" height="240">
@@ -303,7 +327,7 @@ python protomotions/train_agent.py \
     --robot-name soma23 --simulator isaaclab --headless \
     --motion-file data/soma_seed_curated.pt \
     --experiment-path examples/experiments/gpc/prior.py \
-    --tracker-checkpoint data/pretrained_models/motion_tracker/soma_bones_fsq/last.ckpt \
+    --tracker-checkpoint data/pretrained_models/motion_tracker/soma_bones_fsq/inference_last.ckpt \
     --experiment-name soma_gpc_prior
 
 # 2. Combat SFT: bias the prior toward fighting (warm-starts the league)
@@ -325,13 +349,17 @@ python protomotions/train_agent.py \
     --experiment-name soma_battle_league
 ```
 
-**Watch and evaluate** with `protomotions/battle_tournament.py`:
+**Watch and evaluate** with `protomotions/battle_tournament.py`. `--resolved-configs`
+takes the league run directory (or its `resolved_configs.json`); the tournament
+derives the inference view from that bundle the way `inference_agent.py` does
+(framework inference defaults, then the recipe's `apply_inference_overrides`
+from the `experiment_config.py` saved beside it):
 
 ```bash
 # Exhibition: two checkpoints fight in a windowed viewer (arena ring drawn).
 # Press O to follow the camera, R to restart.
 python protomotions/battle_tournament.py \
-    --resolved-configs results/soma_battle_league/resolved_configs_inference.pt \
+    --resolved-configs results/soma_battle_league \
     --exhibition results/soma_battle_league/inference_last.ckpt \
                  results/soma_battle_league/lightning_logs/version_0/league/policy_0.ckpt \
     --num-envs 2 --matches-per-pairing 4
@@ -342,20 +370,20 @@ python protomotions/battle_tournament.py \
 scripts/record_fight.sh 3
 # Or the underlying CLI, to pick the two fighters explicitly:
 python protomotions/battle_tournament.py \
-    --resolved-configs results/soma_battle_league/resolved_configs_inference.pt \
+    --resolved-configs results/soma_battle_league \
     --exhibition <ckpt_a> <ckpt_b> \
     --record output/fight_videos/a_vs_b.mp4 --bouts 3 --num-envs 2 --deterministic
 
 # Round-robin tournament over league snapshots -> Elo ladder + head-to-head JSON
 python protomotions/battle_tournament.py \
-    --resolved-configs results/soma_battle_league/resolved_configs_inference.pt \
+    --resolved-configs results/soma_battle_league \
     --adapters "results/soma_battle_league/lightning_logs/version_0/league/policy_0.ckpt,..." \
     --matches-per-pairing 16 --num-envs 32 --headless \
     --output results/soma_battle_league/tournament.json
 
 # Diagnostic: print opponent-observation and engagement stats (no matches)
 python protomotions/battle_tournament.py \
-    --resolved-configs results/soma_battle_league/resolved_configs_inference.pt \
+    --resolved-configs results/soma_battle_league \
     --exhibition <ckpt_a> <ckpt_b> --headless --probe-steps 120
 ```
 
@@ -421,17 +449,17 @@ Would like to use your own simulator? Implement these APIs interfacing among dif
 
 📄 [`protomotions/simulator/base_simulator/`](protomotions/simulator/base_simulator/)
 
-Refer to this community-contributed example:
+Refer to the MuJoCo backend as the smallest reference implementation:
 
-📄 [`protomotions/simulator/genesis/`](protomotions/simulator/genesis/)
+📄 [`protomotions/simulator/mujoco/`](protomotions/simulator/mujoco/)
 
 ### 🤖 Add Your Own Robot
 
 Want to add your own robot? Follow these steps:
 
 1. Add your `.xml` MuJoCo spec file to [`protomotions/data/assets/mjcf/`](protomotions/data/assets/mjcf/)
-2. Fill in config fields (see examples like [`protomotions/robot_configs/g1.py`](protomotions/robot_configs/g1.py))
-3. Register in [`protomotions/robot_configs/factory.py`](protomotions/robot_configs/factory.py)
+2. Create `protomotions/robot_configs/<your_robot>.py` defining exactly one class whose direct base is `RobotConfig` (copy [`protomotions/robot_configs/g1.py`](protomotions/robot_configs/g1.py) and fill in the fields)
+3. That is the registration: [`protomotions/robot_configs/factory.py`](protomotions/robot_configs/factory.py) scans that directory, so the file's stem is the name you pass to `--robot-name`. There is nothing to edit in the factory. If the robot goes into this repository and you run the test suite, also add its name to `_ROBOTS` in [`protomotions/tests/test_robot_facts_d1.py`](protomotions/tests/test_robot_facts_d1.py), which pins the registered list.
 
 And you're good to go!
 
@@ -439,19 +467,19 @@ And you're good to go!
 
 ## Documentation
 
-📚 **[Full Documentation](https://protomotions.github.io/)**
+📚 **[Full Documentation](https://nvlabs.github.io/ProtoMotions/)**
 
-- [Installation Guide](https://protomotions.github.io/getting_started/installation.html)
-- [Quick Start](https://protomotions.github.io/getting_started/quickstart.html)
-- [GPC and PEFT](https://protomotions.github.io/user_guide/gpc.html)
-- [AMASS Data Preparation](https://protomotions.github.io/getting_started/amass_preparation.html)
-- [PHUMA Data Preparation](https://protomotions.github.io/getting_started/phuma_preparation.html)
-- [SEED BVH Data Preparation](https://protomotions.github.io/getting_started/seed_bvh_preparation.html)
-- [SEED G1 CSV Data Preparation](https://protomotions.github.io/getting_started/seed_g1_csv_preparation.html)
-- [Kimodo Data Preparation](https://protomotions.github.io/getting_started/kimodo_preparation.html)
-- [Tutorials](https://protomotions.github.io/tutorials/)
-- [API Reference](https://protomotions.github.io/api_reference/)
-- [G1 Deployment: Data to Real Robot](https://protomotions.github.io/tutorials/workflows/g1_deployment.html)
+- [Installation Guide](https://nvlabs.github.io/ProtoMotions/getting_started/installation.html)
+- [Quick Start](https://nvlabs.github.io/ProtoMotions/getting_started/quickstart.html)
+- [GPC and PEFT](https://nvlabs.github.io/ProtoMotions/user_guide/gpc.html)
+- [AMASS Data Preparation](https://nvlabs.github.io/ProtoMotions/getting_started/amass_preparation.html)
+- [PHUMA Data Preparation](https://nvlabs.github.io/ProtoMotions/getting_started/phuma_preparation.html)
+- [SEED BVH Data Preparation](https://nvlabs.github.io/ProtoMotions/getting_started/seed_bvh_preparation.html)
+- [SEED G1 CSV Data Preparation](https://nvlabs.github.io/ProtoMotions/getting_started/seed_g1_csv_preparation.html)
+- [Kimodo Data Preparation](https://nvlabs.github.io/ProtoMotions/getting_started/kimodo_preparation.html)
+- [Tutorials](https://nvlabs.github.io/ProtoMotions/tutorials/)
+- [API Reference](https://nvlabs.github.io/ProtoMotions/api_reference/)
+- [G1 Deployment: Data to Real Robot](https://nvlabs.github.io/ProtoMotions/tutorials/workflows/g1_deployment.html)
 
 ---
 
@@ -461,7 +489,12 @@ We welcome contributions! Please read our [**Contributing Guide**](CONTRIBUTING.
 
 ## License
 
-ProtoMotions3 is released under the [**Apache-2.0 License**](LICENSE.md).
+ProtoMotions3 source code is released under the [**Apache-2.0 License**](LICENSE.md).
+
+NVIDIA-provided pretrained models are released under the **NVIDIA Open Model
+License**, unless their model card explicitly states otherwise. Each model
+directory includes its model card, license and attribution notice. See
+[model licensing and redistribution](legal/MODEL-LICENSING.md).
 
 Third-party software and bundled asset notices are listed in [legal/](legal/), including Unitree, BeyondMimic, Isaac Lab, and SMPL/SMPL-H attribution and license notices.
 

@@ -3,6 +3,7 @@
 
 """Configuration classes for base simulator and domain randomization."""
 
+import math
 from typing import Literal, Tuple, List, Dict, Optional, Any, Union
 import torch
 import re
@@ -56,7 +57,7 @@ def get_matching_indices(
 class MarkerConfig:
     """Configuration for a single marker instance."""
 
-    size: Literal["tiny", "small", "regular"] = field(
+    size: Literal["tiny", "small", "regular", "large", "huge"] = field(
         default="regular", metadata={"help": "Marker size for visualization."}
     )
     scale: Optional[float] = field(
@@ -213,6 +214,22 @@ class ActionNoiseDomainRandomizationConfig:
 
 
 @dataclass
+class LatencyDomainRandomizationConfig:
+    """Configuration for action latency randomization."""
+
+    max_latency_ms: float = field(
+        default=0.0,
+        metadata={
+            "help": "Maximum action latency in milliseconds. Zero disables randomization."
+        },
+    )
+
+    def __post_init__(self):
+        if not math.isfinite(self.max_latency_ms) or self.max_latency_ms < 0.0:
+            raise ValueError("max_latency_ms must be non-negative.")
+
+
+@dataclass
 class FrictionDomainRandomizationConfig:
     """Configuration for friction domain randomization."""
 
@@ -220,13 +237,13 @@ class FrictionDomainRandomizationConfig:
         default=10,
         metadata={"help": "Number of friction buckets for environments.", "min": 1},
     )
-    static_friction_range: Tuple[float, float] = field(
+    static_friction_range: Optional[Tuple[float, float]] = field(
         default=(0.5, 1.5), metadata={"help": "Range (min, max) for static friction."}
     )
-    dynamic_friction_range: Tuple[float, float] = field(
+    dynamic_friction_range: Optional[Tuple[float, float]] = field(
         default=(0.5, 1.5), metadata={"help": "Range (min, max) for dynamic friction."}
     )
-    restitution_range: Tuple[float, float] = field(
+    restitution_range: Optional[Tuple[float, float]] = field(
         default=(0.0, 0.1), metadata={"help": "Range (min, max) for restitution."}
     )
     body_names: Optional[List[str]] = field(
@@ -243,6 +260,63 @@ class FrictionDomainRandomizationConfig:
             raise ValueError("Only one of body_names or body_indices must be provided.")
         if self.body_names is None and self.body_indices is None:
             raise ValueError("Either body_names or body_indices must be provided.")
+
+
+@dataclass
+class BodyMassDomainRandomizationConfig:
+    """Configuration for robot rigid-body mass randomization.
+
+    ``mass_range`` contains absolute kilograms.  Log-uniform sampling is the
+    default because the useful range for small end-effectors spans orders of
+    magnitude (for example, 1 g through 1 kg).  Inertia tensors are scaled by
+    the same mass ratio by simulator backends that expose mutable inertias.
+    """
+
+    num_buckets: int = field(
+        default=10,
+        metadata={"help": "Number of mass buckets for environments.", "min": 1},
+    )
+    mass_range: Tuple[float, float] = field(
+        default=(1e-3, 1.0),
+        metadata={"help": "Absolute mass range in kilograms (min, max)."},
+    )
+    log_uniform: bool = field(
+        default=True,
+        metadata={"help": "Sample uniformly in log mass instead of linear mass."},
+    )
+    body_names: Optional[List[str]] = field(
+        default=None,
+        metadata={"help": "Body names to randomize (regex patterns)."},
+    )
+    body_indices: Optional[List[int]] = field(
+        default=None, metadata={"help": "Body indices to randomize."}
+    )
+
+    def __post_init__(self):
+        if self.num_buckets < 1:
+            raise ValueError("num_buckets must be at least 1.")
+        if self.body_names is not None and self.body_indices is not None:
+            raise ValueError("Only one of body_names or body_indices must be provided.")
+        if self.body_names is None and self.body_indices is None:
+            raise ValueError("Either body_names or body_indices must be provided.")
+        if len(self.mass_range) != 2:
+            raise ValueError("mass_range must contain exactly two values.")
+        mass_min, mass_max = self.mass_range
+        if not (math.isfinite(mass_min) and math.isfinite(mass_max)):
+            raise ValueError("mass_range values must be finite.")
+        if mass_min <= 0 or mass_min >= mass_max:
+            raise ValueError("mass_range must satisfy 0 < min < max.")
+
+    def sample(self, num_samples: int, num_bodies: int, device=None) -> torch.Tensor:
+        """Sample absolute masses with shape ``[num_samples, num_bodies]``."""
+
+        samples = torch.rand(num_samples, num_bodies, device=device)
+        mass_min, mass_max = self.mass_range
+        if self.log_uniform:
+            log_min = torch.log(torch.tensor(mass_min, device=device))
+            log_max = torch.log(torch.tensor(mass_max, device=device))
+            return torch.exp(samples * (log_max - log_min) + log_min)
+        return samples * (mass_max - mass_min) + mass_min
 
 
 @dataclass
@@ -403,31 +477,9 @@ class CenterOfMassDomainRandomizationConfig:
 
 @dataclass
 class RobotNoiseConfig:
-    """Configuration for robot state noise.
+    """Reset-only uniform perturbations of joints and the physical root state.
 
-    Used for both observation noise (domain randomization during training) and
-    reset noise (Reference State Initialization / RSI).
-
-    For observation noise: adds noise to state observations for sim-to-real transfer.
-    When enabled, regular state variables have noise applied while privileged_*
-    versions remain clean for asymmetric actor-critic training.
-
-    For reset noise (RSI): adds noise to the robot's physics state during
-    environment resets, helping the policy learn to recover from imperfect
-    initial conditions.
-
-    Noise values are scales for additive uniform noise in [-scale, +scale].
-    Each field accepts a scalar (uniform across all axes) or a list for
-    per-axis control (e.g., [x, y, z]).
-
-    Observation noise is applied hierarchically:
-    - DOF noise: applied to joint positions and velocities
-    - Root noise: applied to root body orientation and angular velocity
-    - Anchor noise: applied to anchor body orientation and angular velocity
-    - Whole-body noise: applied to all rigid body positions, rotations, velocities
-
-    Root and anchor noise are applied on top of clean (privileged) data,
-    not on already-noisy whole-body data.
+    Measurement noise belongs to env.sensors, never to this reset config.
     """
 
     # DOF-level noise
@@ -470,40 +522,6 @@ class RobotNoiseConfig:
         },
     )
 
-    # Anchor body noise (observation noise only)
-    anchor_rot_noise: Union[float, List[float]] = field(
-        default=0.0,
-        metadata={"help": "Noise scale for anchor body orientation quaternion."},
-    )
-    anchor_ang_vel_noise: Union[float, List[float]] = field(
-        default=0.0,
-        metadata={"help": "Noise scale for anchor body angular velocity (rad/s)."},
-    )
-
-    # Whole-body noise (all rigid bodies, observation noise only)
-    body_pos_noise: Union[float, List[float]] = field(
-        default=0.0,
-        metadata={"help": "Noise scale for all rigid body positions (meters)."},
-    )
-    body_rot_noise: Union[float, List[float]] = field(
-        default=0.0,
-        metadata={"help": "Noise scale for all rigid body orientations (quaternion)."},
-    )
-    body_vel_noise: Union[float, List[float]] = field(
-        default=0.0,
-        metadata={"help": "Noise scale for all rigid body linear velocities (m/s)."},
-    )
-    body_ang_vel_noise: Union[float, List[float]] = field(
-        default=0.0,
-        metadata={"help": "Noise scale for all rigid body angular velocities (rad/s)."},
-    )
-
-    # Environment observation noise
-    ground_height_noise: Union[float, List[float]] = field(
-        default=0.0,
-        metadata={"help": "Noise scale for ground height observations (meters)."},
-    )
-
     def _is_nonzero(self, value: Union[float, List[float]]) -> bool:
         if isinstance(value, list):
             return any(v != 0.0 for v in value)
@@ -518,14 +536,8 @@ class RobotNoiseConfig:
             or self._is_nonzero(self.root_rot_noise)
             or self._is_nonzero(self.root_vel_noise)
             or self._is_nonzero(self.root_ang_vel_noise)
-            or self._is_nonzero(self.anchor_rot_noise)
-            or self._is_nonzero(self.anchor_ang_vel_noise)
-            or self._is_nonzero(self.body_pos_noise)
-            or self._is_nonzero(self.body_rot_noise)
-            or self._is_nonzero(self.body_vel_noise)
-            or self._is_nonzero(self.body_ang_vel_noise)
-            or self._is_nonzero(self.ground_height_noise)
         )
+
 
 @dataclass
 class PushDomainRandomizationConfig:
@@ -570,7 +582,7 @@ class PushDomainRandomizationConfig:
 class ProjectileConfig:
     """Configuration for projectile cube throwing (J-key perturbation)."""
 
-    num_projectiles: int = 5
+    num_projectiles: int = 0
     cube_half_size_range: Tuple[float, float] = (0.05, 0.15)  # per-pool-index size
     density: float = 500.0  # kg/m^3
     speed_range: Tuple[float, float] = (30.0, 40.0)  # m/s (ASE uses 30-40)
@@ -582,6 +594,7 @@ class ProjectileConfig:
     direction_noise_std: float = 0.1  # std of Gaussian noise added to aim direction
     hide_delay: float = 2.0  # seconds before cube disappears
     hide_z: float = -2.0  # z-position when hidden
+    hide_spacing: float = 4.0  # z-spacing between hidden projectile slots
 
     def get_sizes(self) -> list:
         """Return per-pool-index half sizes, linearly interpolated."""
@@ -591,6 +604,10 @@ class ProjectileConfig:
             return [lo]
         return [lo + (hi - lo) * i / (n - 1) for i in range(n)]
 
+    def hidden_z_for_index(self, projectile_index: int) -> float:
+        """Return a hidden z-position that avoids projectile-projectile overlap."""
+        return self.hide_z - self.hide_spacing * projectile_index
+
 
 @dataclass
 class DomainRandomizationConfig:
@@ -599,8 +616,15 @@ class DomainRandomizationConfig:
     action_noise: Optional[ActionNoiseDomainRandomizationConfig] = field(
         default=None, metadata={"help": "Action noise configuration."}
     )
+    latency: Optional[LatencyDomainRandomizationConfig] = field(
+        default=None, metadata={"help": "Action latency randomization configuration."}
+    )
     friction: Optional[FrictionDomainRandomizationConfig] = field(
         default=None, metadata={"help": "Friction randomization configuration."}
+    )
+    body_mass: Optional[BodyMassDomainRandomizationConfig] = field(
+        default=None,
+        metadata={"help": "Robot rigid-body mass randomization configuration."},
     )
     center_of_mass: Optional[CenterOfMassDomainRandomizationConfig] = field(
         default=None, metadata={"help": "Center of mass randomization configuration."}
@@ -608,10 +632,6 @@ class DomainRandomizationConfig:
     object_assets: Optional[ObjectAssetDomainRandomizationConfig] = field(
         default=None,
         metadata={"help": "Scene object asset property randomization configuration."},
-    )
-    observation_noise: Optional[RobotNoiseConfig] = field(
-        default=None,
-        metadata={"help": "Observation noise configuration for sim-to-real transfer."},
     )
     push: Optional[PushDomainRandomizationConfig] = field(
         default=None,
@@ -621,14 +641,21 @@ class DomainRandomizationConfig:
 
 @dataclass
 class SimParams:
-    """Configuration for core simulation parameters."""
+    """Configuration for core simulation parameters.
 
-    fps: int = field(
-        default=60, metadata={"help": "Simulation frames per second.", "min": 1}
-    )
-    decimation: int = field(
-        default=4,
-        metadata={"help": "Number of physics steps per control step.", "min": 1},
+    Physics steps per control step are not stored here: the policy's control
+    rate is ``RobotConfig.control_hz`` and ``Simulator.__init__`` derives the
+    decimation as ``sim.fps // control_hz``.
+    """
+
+    fps: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "Simulation frames per second. None means derive it as "
+            "control_hz times the backend's physics substeps per control step; "
+            "an explicit value is honoured and must be a multiple of control_hz.",
+            "min": 1,
+        },
     )
 
 
@@ -711,6 +738,13 @@ class SimulatorConfig:
         default=None,
         metadata={"help": "Quaternion format: True for xyzw, False for wxyz."},
     )
+    default_robot_friction: float = field(
+        default=1.0,
+        metadata={
+            "help": "Friction coefficient assigned to character collision shapes.",
+            "min": 0.0,
+        },
+    )
     headless: bool = field(
         default=None, metadata={"help": "Run without GUI visualization."}
     )
@@ -718,7 +752,7 @@ class SimulatorConfig:
         default=None, metadata={"help": "Number of parallel environments.", "min": 1}
     )
     sim: SimParams = field(
-        default=None, metadata={"help": "Simulation parameters (fps, decimation)."}
+        default=None, metadata={"help": "Simulation parameters (fps)."}
     )
     experiment_name: str = field(
         default=None, metadata={"help": "Name for this experiment (used for logging)."}
@@ -760,7 +794,7 @@ class SimulatorConfig:
         metadata={
             "help": (
                 "Projectile cube perturbation configuration (J-key throws). "
-                "Set num_projectiles=0 to disable projectiles."
+                "Training defaults to no projectiles; inference enables one."
             )
         },
     )
@@ -774,7 +808,7 @@ class SimulatorConfig:
                 "None = disabled (no acceleration limit)."
             ),
             "min": 0.0,
-        }
+        },
     )
 
     def __post_init__(self):
@@ -786,6 +820,19 @@ class SimulatorConfig:
         assert (
             self.experiment_name is not None
         ), "SimulatorConfig.experiment_name must be provided"
+        # The action-latency bound is checked in Simulator.__init__, where the
+        # robot's control_hz is known: max_latency_ms must not exceed one control
+        # interval (1000 / control_hz ms). SimParams has no decimation to check.
+
+    def apply_inference_defaults(self) -> None:
+        """Make the J-key projectile perturbation available during inference.
+
+        Training defaults to no projectiles; inference enables one so the key
+        does something. A recipe or ``--overrides`` can still set any pool size,
+        including zero.
+        """
+        if self.projectile.num_projectiles == 0:
+            self.projectile.num_projectiles = 1
 
 
 @dataclass

@@ -15,15 +15,15 @@ Follows whichever dog the camera follows (the viewer's next/previous env keys).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional
 
 from torch import Tensor
 
-from protomotions.envs.context_views import EnvContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
+from protomotions.envs.control.chase_world import ChaseWorld
+from protomotions.envs.control.task_inputs import TaskInputs
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
 
 
 @dataclass
@@ -32,6 +32,8 @@ class ChaseCaptionConfig(ControlComponentConfig):
 
     _target_: str = "protomotions.envs.control.chase_caption.ChaseCaption"
 
+    # Kept for older bundles: the demonstrator and the ball are the chase
+    # world's "goal" and "ball".
     goal_component: str = "masked_mimic"
     ball_component: str = "ball"
     # The recorder's tables when empty (LeRobotRecorderConfig).
@@ -47,8 +49,9 @@ class ChaseCaption(ControlComponent):
 
     config: ChaseCaptionConfig
 
-    def __init__(self, config: ChaseCaptionConfig, env: "BaseEnv"):
-        super().__init__(config, env)
+    def __init__(self, config: ChaseCaptionConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        self._world = ChaseWorld.of(inputs)
         from protomotions.envs.control.lerobot_recorder import LeRobotRecorderConfig
 
         defaults = LeRobotRecorderConfig()
@@ -60,11 +63,9 @@ class ChaseCaption(ControlComponent):
         self._shown = None
         self._failed = False
 
-    def reset(self, env_ids: Tensor) -> None:
-        pass
-
-    def populate_context(self, ctx: EnvContext) -> None:
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
         """Visualization only."""
+        return {}
 
     def _build(self) -> None:
         """The overlay: a dark box centred at the bottom of the viewport."""
@@ -99,13 +100,13 @@ class ChaseCaption(ControlComponent):
     def _texts(self, e: int):
         from protomotions.envs.control.lerobot_recorder import language_texts
 
-        goal = self.env.control_manager.components[self.config.goal_component]
-        ball = self.env.control_manager.components.get(self.config.ball_component)
+        goal = self._world.peer("goal")
+        ball = self._world.peer("ball", required=False)
         source = getattr(ball, "command_source", None)
         colors = list(getattr(getattr(source, "config", None), "colors", None) or ["red"])
         prompt, truth = language_texts(
             goal, source, self._prompts, self._responses, colors,
-            self.env.num_envs, self.env.device,
+            self.inputs.num_envs, self.inputs.device,
         )[e]
         vla_said: Optional[List[str]] = getattr(goal, "_vla_prev", None)
         if vla_said is not None:
@@ -114,13 +115,20 @@ class ChaseCaption(ControlComponent):
             return f'dog {e}:  "{prompt}"', f"VLA: {vla_said[e]}     (demonstrator: {truth})"
         return f'dog {e}:  "{prompt}"', truth
 
-    def step(self) -> None:
-        if self.env.simulator.headless or self._failed:
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        self._draw()
+        return {}
+
+    def _draw(self) -> None:
+        # No marker audience (headless, no camera): nothing to caption. A
+        # headless camera run has no viewport either; _build then fails
+        # once, says so, and the caption stays off.
+        if self.inputs.headless or self._failed:
             return
         try:
             if self._frame is None:
                 self._build()
-            e = int(getattr(self.env.simulator, "_camera_target", {}).get("env", 0))
+            e = self._world.followed_env()
             shown = self._texts(e)
         except Exception as err:  # noqa: BLE001 -- say so once, keep the sim running
             print(f"[chase-caption] cannot draw the caption ({err!r}) -- no caption.", flush=True)

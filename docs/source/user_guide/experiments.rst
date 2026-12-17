@@ -3,6 +3,8 @@ Experiments
 
 ProtoMotions implements several state-of-the-art algorithms for physics-based character animation.
 This page provides a high-level overview of each approach and when to use them.
+Every ``train_agent.py`` call needs ``--num-envs`` and ``--batch-size``; the
+example commands below include them, with per-GPU sizes.
 
 Mimic
 -----
@@ -24,19 +26,69 @@ reproduce the motion while maintaining physical plausibility.
 
 * ``mlp.py`` - MLP policy for flat terrain
 * ``mlp_complex_terrain.py`` - MLP policy for complex terrains (stairs, slopes, etc.)
-* ``mlp_domain_rand.py`` - Reduced coordinate observations with domain randomization for sim2real
-* ``transformer.py``, ``transformer_complex_terrain.py`` - Transformer variants with more future observation frames
+* ``mlp_no_contact.py`` and ``mlp_complex_terrain_no_contact.py`` - the same two
+  recipes without contact bodies and without the contact-match reward. Use them
+  on IsaacGym, whose GPU pipeline reports one combined force per body and so
+  cannot run a recipe that declares contact bodies.
+* ``mlp_bm_l2c2.py`` - BeyondMimic policy with a torso anchor, L2C2 smoothness regularization, and a self-contact cost on non-foot/non-hand bodies, aimed at sim2real
+* ``fsq.py`` - FSQ tracker over max-coordinates proprioception and target poses
+* ``anatomical_soma_fsq_mimic.py`` - the FSQ tracker on the anatomical SOMA
+  humanoid with G1-class actuators (BeyondMimic actions, raw Gaussian tracking
+  rewards, physical randomization); see
+  :doc:`../robots/anatomic_soma`
+* ``../metatron/g1_teacher.py`` - five-body hybrid FSQ/PPO tracker for G1.
+  See the Metatron section below for training entry points.
+
+The BM recipe uses ``q_target = q_default + 0.25 * effort_limit / stiffness * action``
+without clipping the raw action or changing the robot's PD gains. Its action-rate
+reward is ``-0.1 * sum((action - previous_action)**2)`` on raw policy outputs,
+with no mean, square root, or timestep division. This is distinct from the L2C2
+model loss and from the processed-action L2 norm used by other recipes.
+
+The scale change applies to all newly built configs using
+``make_bm_pd_action_config``. The raw action-rate reward is selected explicitly
+by the BM L2C2 recipe; other recipes keep their existing reward bindings.
+Resume and inference use the action
+scales and reward bindings saved in ``resolved_configs.json``; existing pretrained
+configs are not rewritten. Use a new experiment name to train with this recipe.
 
 **Example command**:
 
 .. code-block:: bash
 
    python protomotions/train_agent.py \
-       --experiment-path examples/experiments/mimic/mlp.py \
+       --experiment-path examples/experiments/mimic/mlp_no_contact.py \
        --robot-name smpl \
        --simulator isaacgym \
        --motion-file <path_to_motion_file> \
+       --num-envs 4096 \
+       --batch-size 16384 \
        --experiment-name smpl_mimic
+
+The command uses ``mlp_no_contact.py`` because it runs on IsaacGym, which
+cannot run a recipe that declares contact bodies; on IsaacLab use ``mlp.py``.
+
+Metatron
+--------
+
+The ``examples/experiments/metatron/`` directory groups the public entry points:
+
+* ``soma_teacher.py``: SOMA23 full-body FSQ/PPO animation tracking, retaining the
+  original motor gains and PD mapping without domain randomization.
+* ``g1_teacher.py``: five-body hybrid FSQ/PPO tracking with G1's robot settings.
+* ``g1_student.py``: basic single-teacher conditional-VAE distillation, documented
+  in :doc:`metatron_student`. No co-distillation runtime is required.
+* ``soma_student.py``: basic SOMA23 single-teacher Transformer conditional-VAE distillation.
+
+The directory README has complete training commands. Use matching retargeted
+motion data for each robot and a new experiment name for scratch training.
+The SAMP-capable **Metatron v1** G1 package is hosted on
+`Hugging Face <https://huggingface.co/nvidia/Metatron-v1/tree/main/G1>`__.
+Run ``python scripts/download_metatron.py`` to fetch its checkpoint, configs,
+model card and NVIDIA Open Model License to ``data/pretrained_models/metatron/G1/``.
+See :doc:`../getting_started/pretrained_models` for playback.
+Its bundled ``experiment_config.py`` is inference-only, not an exact
+training reproduction using the basic student recipe.
 
 ADD (Adversarial Differential Discriminators)
 ---------------------------------------------
@@ -56,6 +108,8 @@ how to combine tracking errors dynamically.
        --robot-name smpl \
        --simulator isaacgym \
        --motion-file <path_to_motion_file> \
+       --num-envs 4096 \
+       --batch-size 16384 \
        --experiment-name smpl_add
 
 MaskedMimic
@@ -76,8 +130,11 @@ text descriptions, or scene information).
 
 .. note::
 
-   MaskedMimic requires a pre-trained Mimic expert model. First, train Mimic on multiple motions, then provide
-   the checkpoint path via ``--overrides``.
+   MaskedMimic distils a pre-trained Mimic expert: the supervised loss targets the expert's
+   actions. First train Mimic on multiple motions, then pass its checkpoint with
+   ``--expert-model-path``. The recipe reads the expert's config bundle beside the checkpoint
+   to add the expert's observations to the environment, so the path must be given on the
+   command line, not through ``--overrides``.
 
 **Example command**:
 
@@ -88,7 +145,9 @@ text descriptions, or scene information).
        --robot-name smpl \
        --simulator isaacgym \
        --motion-file <path_to_motions> \
-       --overrides "agent.config.expert_model_path='<path_to_expert_model>/last.ckpt'" \
+       --expert-model-path <path_to_expert_model>/last.ckpt \
+       --num-envs 2048 \
+       --batch-size 4096 \
        --experiment-name smpl_masked_mimic
 
 GPC and PEFT
@@ -146,6 +205,8 @@ accomplishing task objectives.
        --robot-name g1 \
        --simulator isaacgym \
        --motion-file <path_to_motion> \
+       --num-envs 4096 \
+       --batch-size 16384 \
        --experiment-name g1_amp
 
 Steering
@@ -170,6 +231,8 @@ learns to walk/run in user-specified directions while maintaining natural motion
        --robot-name g1 \
        --simulator isaacgym \
        --motion-file <path_to_motion> \
+       --num-envs 4096 \
+       --batch-size 16384 \
        --experiment-name g1_steering
 
 ASE (Adversarial Skill Embeddings)
@@ -202,6 +265,8 @@ allowing a single controller to perform many different skills by varying the lat
        --robot-name smpl \
        --simulator isaacgym \
        --motion-file <path_to_motions> \
+       --num-envs 4096 \
+       --batch-size 16384 \
        --experiment-name smpl_ase
 
 See Also
@@ -211,4 +276,3 @@ See Also
 * :doc:`gpc` - GPC and PEFT workflow
 * :doc:`../tutorials/code_tutorials` - Step-by-step tutorials
 * :doc:`../getting_started/quickstart` - Quick start guide
-

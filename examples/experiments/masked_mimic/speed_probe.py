@@ -19,7 +19,6 @@ import argparse
 import os
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 
@@ -66,13 +65,6 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     return cfg
 
 
-def apply_inference_overrides(
-    robot_cfg, simulator_cfg, env_cfg, agent_cfg, terrain_cfg,
-    motion_lib_cfg, scene_lib_cfg, args,
-):
-    _transformer().apply_inference_overrides(
-        robot_cfg, simulator_cfg, env_cfg, agent_cfg, terrain_cfg,
-        motion_lib_cfg, scene_lib_cfg, args,
-    )
-    if env_cfg is not None:
-        _install_probe(env_cfg)
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
+    _transformer().apply_inference_overrides(configs, args)
+    _install_probe(configs.env)

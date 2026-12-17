@@ -12,6 +12,8 @@ from torch import Tensor
 import numpy as np
 from rich.progress import Progress
 import os
+import xml.etree.ElementTree as ET
+from protomotions.assets import get_asset_root, resolve_asset_root
 from protomotions.components.terrains.terrain import Terrain
 from protomotions.components.terrains.config import CombineMode
 from protomotions.components.scene_lib import (
@@ -33,6 +35,10 @@ from protomotions.simulator.base_simulator.simulator_state import (
     ResetState,
 )
 from protomotions.simulator.base_simulator.simulator import Simulator, ControlType
+from protomotions.simulator.base_simulator.utils import (
+    get_friction_bucket_count,
+    get_friction_table,
+)
 from protomotions.simulator.base_simulator.config import (
     MarkerState,
     VisualizationMarkerConfig,
@@ -41,6 +47,25 @@ from protomotions.simulator.base_simulator.config import (
     ProjectileConfig,
 )
 import tempfile
+
+
+def _relativize_mjcf_asset_paths(path: str) -> None:
+    """Rewrite absolute asset paths in an MJCF file relative to its folder.
+
+    The prepared robot MJCF (see ``prepare_robot_mjcf``) names meshes by
+    absolute path. Gym's loader joins every asset path onto the asset folder,
+    absolute or not, so it cannot find them and crashes on import.
+    """
+    tree = ET.parse(path)
+    folder = os.path.dirname(os.path.abspath(path))
+    changed = False
+    for element in tree.getroot().iter():
+        for attribute, value in list(element.attrib.items()):
+            if attribute.startswith("file") and os.path.isabs(value):
+                element.set(attribute, os.path.relpath(value, folder))
+                changed = True
+    if changed:
+        tree.write(path)
 
 
 class IsaacGymSimulator(Simulator):
@@ -54,6 +79,17 @@ class IsaacGymSimulator(Simulator):
         scene_lib: SceneLib,
         custom_key_handlers: Optional[Dict[str, callable]] = None,
     ) -> None:
+        assert not robot_config.contact_bodies, (
+            "IsaacGym contact reporting is not supported. robot.contact_bodies "
+            f"is {robot_config.contact_bodies!r}, which turns contact reporting "
+            "on, but IsaacGym's GPU pipeline only reports one combined force per "
+            "body, not what each body is touching (terrain, another body or an "
+            "object). If this recipe has contact observations, rewards or "
+            "terminations, run it with --simulator isaaclab instead. If nothing "
+            "in it reads contacts (for example, the SMPLX robot config lists its "
+            "finger bodies by default), add --overrides robot.contact_bodies=None "
+            "to run it on IsaacGym."
+        )
         super().__init__(
             config=config,
             robot_config=robot_config,
@@ -102,6 +138,11 @@ class IsaacGymSimulator(Simulator):
         # Projectile storage (populated during env creation)
         self._projectile_handles: list = [[] for _ in range(self.num_envs)]
         self._projectile_sim_indices: list = []
+        # Gym keeps only the last indexed setter of each kind before simulate.
+        # Stage every producer (reset/restore, pushes, projectiles, markers) and
+        # flush their union once. This backend owns that API constraint.
+        self._pending_root_ids = []
+        self._pending_dof_ids = []
 
     def _create_simulation(self) -> None:
         """Create the IsaacGym simulation environment.
@@ -109,7 +150,7 @@ class IsaacGymSimulator(Simulator):
         Called by base class _initialize_with_markers() after visualization markers
         are set. Creates simulation, viewer, and acquires tensors.
         """
-        # Scene construction below needs _proj_config before _init_projectiles runs
+        # Scene construction below needs _proj_config before _init_projectiles runs.
         self._resolve_proj_config()
 
         # Update marker names ordering from visualization markers
@@ -146,14 +187,12 @@ class IsaacGymSimulator(Simulator):
         self._gym.refresh_dof_state_tensor(self._sim)
         self._gym.refresh_actor_root_state_tensor(self._sim)
         self._gym.refresh_rigid_body_state_tensor(self._sim)
-        self._gym.refresh_net_contact_force_tensor(self._sim)
         self._gym.refresh_force_sensor_tensor(self._sim)
 
         # get gym GPU state tensors
         actor_root_state = self._gym.acquire_actor_root_state_tensor(self._sim)
         dof_state_tensor = self._gym.acquire_dof_state_tensor(self._sim)
         rigid_body_state = self._gym.acquire_rigid_body_state_tensor(self._sim)
-        contact_force_tensor = self._gym.acquire_net_contact_force_tensor(self._sim)
 
         dof_force_tensor = self._gym.acquire_dof_force_tensor(self._sim)
         self._dof_force_tensor: Tensor = gymtorch.wrap_tensor(dof_force_tensor).view(
@@ -163,7 +202,6 @@ class IsaacGymSimulator(Simulator):
         self._gym.refresh_dof_state_tensor(self._sim)
         self._gym.refresh_actor_root_state_tensor(self._sim)
         self._gym.refresh_rigid_body_state_tensor(self._sim)
-        self._gym.refresh_net_contact_force_tensor(self._sim)
         self._gym.refresh_force_sensor_tensor(self._sim)
 
         self._root_states: Tensor = gymtorch.wrap_tensor(actor_root_state)
@@ -217,6 +255,19 @@ class IsaacGymSimulator(Simulator):
         self._rigid_body_ang_vel = rigid_body_state_reshaped[
             ..., : self._num_bodies, 10:13
         ]
+        # Read after per-actor COM randomization. Gym stores COM velocities even
+        # though body positions refer to link origins.
+        self._body_com_offsets = torch.tensor(
+            [
+                [
+                    [p.com.x, p.com.y, p.com.z]
+                    for p in self._gym.get_actor_rigid_body_properties(env, actor)
+                ]
+                for env, actor in zip(self._envs, self._humanoid_handles)
+            ],
+            device=self.device,
+            dtype=self._rigid_body_pos.dtype,
+        )
 
         # self._reset_states = RobotState(
         #     dof_pos=torch.zeros(
@@ -243,25 +294,15 @@ class IsaacGymSimulator(Simulator):
         self._rigid_body_vel[:, 0, :] = 0
         self._rigid_body_ang_vel[:, 0, :] = 0
 
-        contact_force_tensor = gymtorch.wrap_tensor(contact_force_tensor)
-        self._contact_forces = contact_force_tensor.view(
-            self.num_envs, bodies_per_env, 3
-        )[..., : self._num_bodies, :]
-
-        if self.scene_lib.num_objects_per_scene == 0:
-            self._object_contact_forces = None
-        else:
-            self._object_contact_forces = contact_force_tensor.view(
-                self.num_envs, bodies_per_env, 3
-            )[..., self._num_bodies :, :]
-
         if not self.headless:
             self._init_camera()
 
         if self._visualization_markers:
             self._build_marker_state_tensors()
 
-    def _register_custom_user_interface_keys(self, handlers: Dict[str, callable]) -> None:
+    def _register_custom_user_interface_keys(
+        self, handlers: Dict[str, callable]
+    ) -> None:
         for key_name, handler in handlers.items():
             self.user_interface.register_key(
                 key_name,
@@ -346,12 +387,23 @@ class IsaacGymSimulator(Simulator):
         Returns:
             Loaded asset handle (opaque gymapi handle)
         """
-        asset_root = self.robot_config.asset.asset_root
-        asset_file = (
-            getattr(self.robot_config.asset, "urdf_asset_file_name", None)
-            or self.robot_config.asset.asset_file_name
-        )
-        asset_path = os.path.join(asset_root, asset_file)
+        urdf_file = getattr(self.robot_config.asset, "urdf_asset_file_name", None)
+        if urdf_file:
+            # Quadrupeds ship an official URDF whose fixed-joint foot links
+            # must stay separate bodies; it bypasses the MJCF inertia prep.
+            asset_path = str(
+                resolve_asset_root(self.robot_config.asset.asset_root) / urdf_file
+            )
+        else:
+            asset_path = self._get_robot_asset_path()
+            # Only the prepared temporary copy is rewritten; source assets never are.
+            # Resolve symlinks first, so the relative mesh paths and the asset folder
+            # handed to Gym describe the same physical location.
+            if os.path.normpath(os.path.dirname(asset_path)) == os.path.normpath(
+                self._robot_asset_directory.name
+            ):
+                asset_path = os.path.realpath(asset_path)
+                _relativize_mjcf_asset_paths(asset_path)
         asset_root = os.path.dirname(asset_path)
         asset_file = os.path.basename(asset_path)
 
@@ -359,7 +411,10 @@ class IsaacGymSimulator(Simulator):
         return self._gym.load_asset(self._sim, asset_root, asset_file, asset_options)
 
     def _load_marker_asset(self) -> None:
-        asset_root = "protomotions/data/assets/urdf/"
+        # Visualization markers ship with the package, so they resolve against
+        # the packaged asset root rather than the robot's configurable
+        # asset_root (which downstream users may point at their own robots).
+        asset_root = os.path.join(get_asset_root(), "urdf")
         asset_file = "traj_marker.urdf"
         small_asset_file = "traj_marker_small.urdf"
         tiny_asset_file = "traj_marker_tiny.urdf"
@@ -394,7 +449,9 @@ class IsaacGymSimulator(Simulator):
         tm_params.transform.p.x = 0
         tm_params.transform.p.y = 0
         tm_params.transform.p.z = 0.0
-        # IsaacGym only supports "average" friction combine mode (PhysX default)
+        # IsaacGym exposes only PhysX's default AVERAGE rule; the default mode is
+        # MAX, and convert_friction_for_simulator rewrote the terrain for AVERAGE
+        # before construction.
         assert (
             self.terrain.sim_config.combine_mode == CombineMode.AVERAGE
         ), "IsaacGym only supports average friction combine mode"
@@ -482,6 +539,7 @@ class IsaacGymSimulator(Simulator):
 
         # Load the base humanoid asset
         self._humanoid_asset = humanoid_asset = self._load_humanoid_asset()
+        self._set_robot_friction_on_asset(humanoid_asset)
 
         # Create multiple asset variants for friction domain randomization if needed
         self._humanoid_assets_for_friction = self._create_friction_randomized_assets(
@@ -526,12 +584,15 @@ class IsaacGymSimulator(Simulator):
             num_asset_buckets = self._num_object_asset_randomization_buckets()
 
             # Count assets
-            asset_count = sum(
-                1
-                for scene in self.scene_lib.scenes
-                for obj in scene.objects
-                if obj.is_first_instance
-            ) * num_asset_buckets
+            asset_count = (
+                sum(
+                    1
+                    for scene in self.scene_lib.scenes
+                    for obj in scene.objects
+                    if obj.is_first_instance
+                )
+                * num_asset_buckets
+            )
 
             with Progress() as progress:
                 task = progress.add_task(
@@ -800,11 +861,11 @@ class IsaacGymSimulator(Simulator):
         for dof_name, dof_info in self.robot_config.control.control_info.items():
             if dof_info.effort_limit is not None:
                 dof_props["effort"][
-                    self.robot_config.kinematic_info.dof_names.index(dof_name)
+                    self._dof_names.index(dof_name)
                 ] = dof_info.effort_limit
             if dof_info.velocity_limit is not None:
                 dof_props["velocity"][
-                    self.robot_config.kinematic_info.dof_names.index(dof_name)
+                    self._dof_names.index(dof_name)
                 ] = dof_info.velocity_limit
 
         if self.control_type == ControlType.BUILT_IN_PD:
@@ -812,23 +873,21 @@ class IsaacGymSimulator(Simulator):
         else:
             dof_props["driveMode"] = gymapi.DOF_MODE_EFFORT
 
-        # Set PD gains for built-in PD controller
-        for i in range(self._num_dof):
-            dof_name = self.robot_config.kinematic_info.dof_names[i]
-            stiffness = self.robot_config.control.control_info[dof_name].stiffness
-            damping = self.robot_config.control.control_info[dof_name].damping
-            armature = self.robot_config.control.control_info[dof_name].armature
-            friction = self.robot_config.control.control_info[dof_name].friction
-            if not self.control_type == ControlType.BUILT_IN_PD:
-                # Manual PD controller handles stiffness-damping.
-                # This disables additional stiffness-damping that is added by the built-in PD controller.
-                stiffness = 0.0
-                damping = 0.0
-
-            dof_props["stiffness"][i] = stiffness
-            dof_props["damping"][i] = damping
-            dof_props["armature"][i] = armature
-            dof_props["friction"][i] = friction
+        # Gym property arrays follow the loaded asset's DOF order.
+        for i, dof_name in enumerate(self._dof_names):
+            info = self.robot_config.control.control_info[dof_name]
+            if self.control_type == ControlType.BUILT_IN_PD:
+                dof_props["stiffness"][i] = info.require("stiffness")
+                dof_props["damping"][i] = info.require("damping")
+            else:
+                # Manual PD controller handles stiffness-damping; disable the
+                # stiffness-damping the built-in PD controller would add.
+                dof_props["stiffness"][i] = 0.0
+                dof_props["damping"][i] = 0.0
+            dof_props["armature"][i] = info.require("armature")
+            # Friction is asset-owned: None leaves IsaacGym's default.
+            if info.friction is not None:
+                dof_props["friction"][i] = info.friction
 
         self._gym.set_actor_dof_properties(env_ptr, humanoid_handle, dof_props)
 
@@ -840,6 +899,9 @@ class IsaacGymSimulator(Simulator):
 
         # Apply COM domain randomization to this specific actor (must be done right after actor creation)
         self._apply_com_domain_randomization_to_actor(env_ptr, humanoid_handle, env_id)
+        self._apply_body_mass_domain_randomization_to_actor(
+            env_ptr, humanoid_handle, env_id
+        )
 
         self._humanoid_handles.append(humanoid_handle)
 
@@ -984,7 +1046,11 @@ class IsaacGymSimulator(Simulator):
 
         for proj_idx in range(self._proj_config.num_projectiles):
             start_pose = gymapi.Transform()
-            start_pose.p = gymapi.Vec3(0.0, 0.0, self._proj_config.hide_z)
+            start_pose.p = gymapi.Vec3(
+                env_id,
+                env_id,
+                self._proj_config.hidden_z_for_index(proj_idx),
+            )
             start_pose.r = gymapi.Quat(0.0, 0.0, 0.0, 1.0)
 
             handle = self._gym.create_actor(
@@ -1125,12 +1191,13 @@ class IsaacGymSimulator(Simulator):
 
     # ===== Group 3: Simulation Steps & State Management =====
     def _physics_step(self) -> None:
-        # For BUILT_IN_PD, set targets once before loop (efficiency)
-        # For PROPORTIONAL/TORQUE, apply inside loop (needs fresh DOF state each substep)
-        if self.control_type == ControlType.BUILT_IN_PD:
+        # Without latency, BUILT_IN_PD targets are set once for efficiency.
+        # Latency and the other control modes are applied at each substep.
+        latency_enabled = self._max_action_latency_ms > 0.0
+        if self.control_type == ControlType.BUILT_IN_PD and not latency_enabled:
             self._apply_control()
         for i in range(self.decimation):
-            if self.control_type != ControlType.BUILT_IN_PD:
+            if self.control_type != ControlType.BUILT_IN_PD or latency_enabled:
                 self._apply_control()
             self._simulate()
             if self.device.type == "cpu":
@@ -1145,7 +1212,6 @@ class IsaacGymSimulator(Simulator):
         self._gym.refresh_rigid_body_state_tensor(self._sim)
         self._gym.refresh_force_sensor_tensor(self._sim)
         self._gym.refresh_dof_force_tensor(self._sim)
-        self._gym.refresh_net_contact_force_tensor(self._sim)
 
     def _set_simulator_env_state(
         self,
@@ -1159,7 +1225,14 @@ class IsaacGymSimulator(Simulator):
         # Set new states
         self._humanoid_root_states[env_ids, 0:3] = new_states.root_pos
         self._humanoid_root_states[env_ids, 3:7] = new_states.root_rot
-        self._humanoid_root_states[env_ids, 7:10] = new_states.root_vel
+        from protomotions.utils.rotations import quat_rotate
+
+        root_com_w = quat_rotate(
+            new_states.root_rot, self._body_com_offsets[env_ids, 0], True
+        )
+        self._humanoid_root_states[env_ids, 7:10] = new_states.root_vel + torch.cross(
+            new_states.root_ang_vel, root_com_w, dim=-1
+        )
         self._humanoid_root_states[env_ids, 10:13] = new_states.root_ang_vel
 
         self._dof_pos[env_ids] = new_states.dof_pos
@@ -1177,31 +1250,63 @@ class IsaacGymSimulator(Simulator):
             object_ids = self._object_indices[env_ids].flatten()
             set_root_state_ids = torch.cat((set_root_state_ids, object_ids), dim=0)
 
-        self._gym.set_actor_root_state_tensor_indexed(
-            self._sim,
-            gymtorch.unwrap_tensor(self._root_states),
-            gymtorch.unwrap_tensor(set_root_state_ids),
-            len(set_root_state_ids),
-        )
-        self._gym.set_dof_state_tensor_indexed(
-            self._sim,
-            gymtorch.unwrap_tensor(self._dof_state),
-            gymtorch.unwrap_tensor(actor_ids),
-            len(actor_ids),
-        )
+        self._pending_root_ids.append(set_root_state_ids.clone())
+        self._pending_dof_ids.append(actor_ids.clone())
+        # Do not refresh here: physics has not consumed the pending writes yet.
+        # Fresh link state is reconstructed below rather than read from Gym's
+        # stale body cache. PD targets come from _apply_control before simulate.
+        self._refresh_reset_body_state(new_states, env_ids)
 
-        if self.control_type == ControlType.BUILT_IN_PD:
-            self._gym.set_dof_position_target_tensor_indexed(
-                self._sim,
-                gymtorch.unwrap_tensor(self._dof_pos.contiguous()),
-                gymtorch.unwrap_tensor(actor_ids),
-                len(actor_ids),
-            )
+    def _refresh_reset_body_state(self, new_states, env_ids) -> None:
+        from protomotions.simulator.isaacgym.reset_kinematics import reset_body_state
+        from protomotions.utils.rotations import quat_rotate
 
-        self._refresh_sim_tensors()
+        common = new_states.clone().convert_to_common(self.data_conversion)
+        pos, quat, vel, angular = reset_body_state(
+            self.robot_config.kinematic_info, common
+        )
+        order = self.data_conversion.body_convert_to_sim
+        pos, quat, vel, angular = (
+            value[:, order] for value in (pos, quat, vel, angular)
+        )
+        offsets = quat_rotate(
+            quat.reshape(-1, 4), self._body_com_offsets[env_ids].reshape(-1, 3), True
+        ).reshape_as(pos)
+        self._rigid_body_pos[env_ids] = pos
+        self._rigid_body_rot[env_ids] = quat  # Gym and common both use xyzw.
+        self._rigid_body_vel[env_ids] = vel + torch.cross(angular, offsets, dim=-1)
+        self._rigid_body_ang_vel[env_ids] = angular
+
+    def _flush_pending_state(self) -> list:
+        submitted = []
+        for pending, setter, state in (
+            (
+                self._pending_root_ids,
+                self._gym.set_actor_root_state_tensor_indexed,
+                self._root_states,
+            ),
+            (
+                self._pending_dof_ids,
+                self._gym.set_dof_state_tensor_indexed,
+                self._dof_state,
+            ),
+        ):
+            if pending:
+                ids = torch.cat(pending).unique().to(dtype=torch.int32)
+                setter(
+                    self._sim,
+                    gymtorch.unwrap_tensor(state),
+                    gymtorch.unwrap_tensor(ids),
+                    ids.numel(),
+                )
+                submitted.append(ids)
+                pending.clear()
+        return submitted
 
     def _simulate(self) -> None:
+        submitted_ids = self._flush_pending_state()
         self._gym.simulate(self._sim)
+        del submitted_ids  # Keep the index buffers alive until Gym consumes them.
         if self.device == "cpu":
             self._gym.fetch_results(self._sim, True)
         self._gym.refresh_dof_state_tensor(self._sim)
@@ -1224,6 +1329,10 @@ class IsaacGymSimulator(Simulator):
         root_rot = self._humanoid_root_states[..., 3:7].clone()
         root_vel = self._humanoid_root_states[..., 7:10].clone()
         root_ang_vel = self._humanoid_root_states[..., 10:13].clone()
+        from protomotions.utils.rotations import quat_rotate
+
+        offset = quat_rotate(root_rot, self._body_com_offsets[:, 0], True)
+        root_vel -= torch.cross(root_ang_vel, offset, dim=-1)
         if env_ids is not None:
             root_pos = root_pos[env_ids]
             root_rot = root_rot[env_ids]
@@ -1257,30 +1366,19 @@ class IsaacGymSimulator(Simulator):
             state_conversion=StateConversion.SIMULATOR,
         )
 
-    def _get_simulator_bodies_contact_buf(self, env_ids=None) -> RobotState:
-        contact_forces = self._contact_forces.clone()
-        if env_ids is not None:
-            contact_forces = contact_forces[env_ids]
-        return RobotState(
-            rigid_body_contact_forces=contact_forces,
-            state_conversion=StateConversion.SIMULATOR,
-        )
-
-    def _get_simulator_object_contact_buf(self, env_ids=None) -> ObjectState:
-        object_contact_forces = self._object_contact_forces.clone()
-        if env_ids is not None:
-            object_contact_forces = object_contact_forces[env_ids]
-        return ObjectState(
-            contact_forces=object_contact_forces,
-            state_conversion=StateConversion.SIMULATOR,
-        )
-
     def _get_simulator_bodies_state(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> RobotState:
         body_pos = self._rigid_body_pos.clone()
         body_rot = self._rigid_body_rot.clone()
-        body_vel = self._rigid_body_vel.clone()
+        from protomotions.utils.rotations import quat_rotate
+
+        offsets = quat_rotate(
+            body_rot.reshape(-1, 4), self._body_com_offsets.reshape(-1, 3), True
+        ).reshape_as(body_pos)
+        body_vel = self._rigid_body_vel - torch.cross(
+            self._rigid_body_ang_vel, offsets, dim=-1
+        )
         body_ang_vel = self._rigid_body_ang_vel.clone()
         if env_ids is not None:
             body_pos = body_pos[env_ids]
@@ -1364,17 +1462,11 @@ class IsaacGymSimulator(Simulator):
         env_ids: torch.Tensor,
     ) -> None:
         """Apply velocity impulse to robot root by adding to current velocities."""
-        self._gym.refresh_actor_root_state_tensor(self._sim)
         self._humanoid_root_states[env_ids, 7:10] += linear_velocity
         self._humanoid_root_states[env_ids, 10:13] += angular_velocity
 
         actor_ids = self._humanoid_actor_ids[env_ids]
-        self._gym.set_actor_root_state_tensor_indexed(
-            self._sim,
-            gymtorch.unwrap_tensor(self._root_states),
-            gymtorch.unwrap_tensor(actor_ids),
-            len(actor_ids),
-        )
+        self._pending_root_ids.append(actor_ids.clone())
 
     # ===== Projectile Implementation =====
     def _get_projectile_positions_rotations(self) -> tuple:
@@ -1401,6 +1493,12 @@ class IsaacGymSimulator(Simulator):
         """Set root state for specific projectiles via indexed tensor API."""
         # IsaacGym uses wxyz quaternion format
         rot_wxyz = rotations_xyzw[:, [3, 0, 1, 2]]
+        positions = positions.clone()
+        hidden_mask = positions[:, 2] <= self._proj_config.hide_z
+        if hidden_mask.any():
+            hidden_env_offsets = env_ids[hidden_mask].to(positions.dtype)
+            positions[hidden_mask, 0] = hidden_env_offsets
+            positions[hidden_mask, 1] = hidden_env_offsets
 
         self._projectile_root_states[env_ids, proj_indices, 0:3] = positions
         self._projectile_root_states[env_ids, proj_indices, 3:7] = rot_wxyz
@@ -1408,16 +1506,18 @@ class IsaacGymSimulator(Simulator):
         self._projectile_root_states[env_ids, proj_indices, 10:13] = ang_velocities
 
         sim_ids = self._projectile_sim_indices_tensor[env_ids, proj_indices]
-        self._gym.set_actor_root_state_tensor_indexed(
-            self._sim,
-            gymtorch.unwrap_tensor(self._root_states),
-            gymtorch.unwrap_tensor(sim_ids),
-            len(sim_ids),
-        )
+        self._pending_root_ids.append(sim_ids.clone())
 
     # ===== Group 6: Domain Randomization =====
     # - IsaacGym: Must set friction on asset before actor creation
     #   Solution: Create min(num_buckets, num_envs) assets, evenly distribute to environments
+
+    def _set_robot_friction_on_asset(self, asset) -> None:
+        """Set the configured baseline friction on every character collision shape."""
+        shape_props = self._gym.get_asset_rigid_shape_properties(asset)
+        for shape_prop in shape_props:
+            shape_prop.friction = self.config.default_robot_friction
+        self._gym.set_asset_rigid_shape_properties(asset, shape_props)
 
     def _create_friction_randomized_assets(self, base_asset) -> List:
         """Create multiple asset copies with different friction/restitution values for domain randomization.
@@ -1426,8 +1526,11 @@ class IsaacGymSimulator(Simulator):
         We create min(num_buckets, num_envs) asset variants and distribute them across environments.
         Matches IsaacLab's approach of creating min(num_buckets, num_envs) samples.
 
-        Both IsaacGym and IsaacLab use "average" friction combine mode (PhysX default):
+        IsaacGym combines by AVERAGE, the PhysX default and the only rule it exposes:
             effective_friction = (robot_friction + terrain_friction) / 2
+        convert_friction_for_simulator rewrote the terrain and the friction ranges for
+        that rule before construction (the config default is MAX; IsaacLab applies the
+        configured mode natively).
 
         Note: IsaacGym only has single friction property (not separate static/dynamic like IsaacLab).
         We use static_friction as the representative value.
@@ -1443,10 +1546,15 @@ class IsaacGymSimulator(Simulator):
         ):
             return [base_asset]  # No friction randomization, use single asset
 
+        friction_dr = self._domain_randomization["friction"]
+        friction_table = get_friction_table(friction_dr)
+        restitution = friction_dr.get("restitution")
         # Note: base simulator already creates min(num_buckets, num_envs) samples
-        num_assets_to_create = self._domain_randomization["friction"][
-            "static_friction"
-        ].shape[0]
+        num_assets_to_create = get_friction_bucket_count(friction_dr)
+        if num_assets_to_create == 0 or (
+            friction_table is None and restitution is None
+        ):
+            return [base_asset]
         # body_indices stored for reference but not used (we apply friction to all shapes)
         # body_indices = self._domain_randomization["friction"]["body_indices"]
 
@@ -1470,18 +1578,17 @@ class IsaacGymSimulator(Simulator):
 
             # Use the first body's randomized values for all shapes (simplified approach)
             # For most configs like body_names=[".*"], all bodies get the same randomization anyway
-            sampled_friction = self._domain_randomization["friction"][
-                "static_friction"
-            ][i, 0].item()
-            sampled_restitution = self._domain_randomization["friction"]["restitution"][
-                i, 0
-            ].item()
-
             for shape_prop in shape_props:
-                # Use pre-randomized friction value directly (no adjustment needed - both sims use average mode)
+                # Use the pre-randomized friction value directly: the ranges were
+                # converted for IsaacGym's AVERAGE rule before construction
                 # Note: IsaacGym only has single friction property, not separate static/dynamic
-                shape_prop.friction = sampled_friction
-                shape_prop.restitution = sampled_restitution
+                shape_prop.friction = (
+                    friction_table[i, 0].item()
+                    if friction_table is not None
+                    else self.config.default_robot_friction
+                )
+                if restitution is not None:
+                    shape_prop.restitution = restitution[i, 0].item()
 
             self._gym.set_asset_rigid_shape_properties(asset, shape_props)
             assets.append(asset)
@@ -1612,6 +1719,34 @@ class IsaacGymSimulator(Simulator):
             env_ptr, humanoid_handle, body_props, recomputeInertia=False
         )
 
+    def _apply_body_mass_domain_randomization_to_actor(
+        self, env_ptr, humanoid_handle, env_id: int
+    ) -> None:
+        """Apply sampled robot body masses immediately after actor creation."""
+
+        if (
+            self._domain_randomization is None
+            or "body_mass" not in self._domain_randomization
+        ):
+            return
+
+        body_mass = self._domain_randomization["body_mass"]
+        body_props = self._gym.get_actor_rigid_body_properties(env_ptr, humanoid_handle)
+        bucket_id = env_id % body_mass["mass"].shape[0]
+        for body_offset, body_idx in enumerate(body_mass["body_indices"]):
+            new_mass = float(body_mass["mass"][bucket_id, body_offset].item())
+            old_mass = body_props[body_idx].mass
+            if old_mass <= 0:
+                raise ValueError(
+                    f"Cannot randomize non-positive mass for robot body index {body_idx}."
+                )
+            self._scale_body_inertia(body_props[body_idx], new_mass / old_mass)
+            body_props[body_idx].mass = new_mass
+
+        self._gym.set_actor_rigid_body_properties(
+            env_ptr, humanoid_handle, body_props, recomputeInertia=False
+        )
+
     # ===== Group 7: Rendering & Visualization =====
     def _init_camera(self) -> None:
         self._gym.refresh_actor_root_state_tensor(self._sim)
@@ -1643,9 +1778,7 @@ class IsaacGymSimulator(Simulator):
 
             # check for keyboard events
             for evt in self._gym.query_viewer_action_events(self._viewer):
-                self.user_interface.handle_key_event(
-                    evt.action, pressed=evt.value > 0
-                )
+                self.user_interface.handle_key_event(evt.action, pressed=evt.value > 0)
 
             if self.device.type != "cpu":
                 self._gym.fetch_results(self._sim, True)
@@ -1679,12 +1812,7 @@ class IsaacGymSimulator(Simulator):
             dim=1,
         )
         self._marker_rot[:] = markers_orientations
-        self._gym.set_actor_root_state_tensor_indexed(
-            self._sim,
-            gymtorch.unwrap_tensor(self._root_states),
-            gymtorch.unwrap_tensor(self._marker_actor_ids),
-            len(self._marker_actor_ids),
-        )
+        self._pending_root_ids.append(self._marker_actor_ids.clone())
 
     def _write_viewport_to_file(self, file_name: str) -> None:
         self._gym.write_viewer_image_to_file(
@@ -1704,7 +1832,8 @@ class IsaacGymSimulator(Simulator):
         self._temp_dir.cleanup()
 
     def _update_camera(self) -> None:
-        self._gym.refresh_actor_root_state_tensor(self._sim)
+        # Root buffers already contain the last step plus pending commands.
+        # Refreshing here could overwrite a reset queued before rendering.
 
         if self._camera_target["element"] == 0:
             current_char_pos = (

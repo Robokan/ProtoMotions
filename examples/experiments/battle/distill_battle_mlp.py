@@ -56,7 +56,7 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--expert",
         required=True,
-        help="League run dir (with resolved_configs.pt + last.ckpt) whose "
+        help="League run dir (with resolved_configs.json + last.ckpt) whose "
         "adapter policy is the distillation teacher.",
     )
     parser.add_argument("--dense-reward-scale", type=float, default=1.0)
@@ -90,9 +90,10 @@ def motion_lib_config(args: argparse.Namespace):
 
 
 def _nearest_surface_params(robot_cfg):
-    from protomotions.envs.component_factories import nearest_surface_obs_params
+    from examples.experiments.gpc.prior_context import nearest_surface_obs_params
 
-    return nearest_surface_obs_params(robot_cfg)
+    # Battles never load scene objects: the terrain is the only surface.
+    return nearest_surface_obs_params(robot_cfg, with_objects=False)
 
 
 def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
@@ -106,25 +107,33 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         battle_task_obs_factory,
         default_battle_reward_components,
     )
-    from protomotions.envs.component_factories import (
-        max_coords_obs_factory,
-        nearest_surface_obs_factory,
-        previous_actions_factory,
-    )
+    from protomotions.envs.mdp_component import MdpComponent
     from protomotions.envs.motion_manager.config import MimicMotionManagerConfig
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
+    )
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_actions_from_state,
+    )
+    from protomotions.envs.obs.nearest_surface_obs import (
+        compute_nearest_surface_vectors,
+    )
 
     observation_components = {
-        "max_coords_obs": max_coords_obs_factory(),
-        "previous_actions": previous_actions_factory(),
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations
+        ),
+        "previous_actions": MdpComponent.from_kernel(
+            compute_historical_actions_from_state, history_steps=1
+        ),
         "task_obs": battle_task_obs_factory(),
-        "nearest_surface": nearest_surface_obs_factory(
-            **_nearest_surface_params(robot_cfg)
+        "nearest_surface": MdpComponent.from_kernel(
+            compute_nearest_surface_vectors, **_nearest_surface_params(robot_cfg)
         ),
     }
 
     cfg = EnvConfig(
         ref_contact_smooth_window=7,
-        num_state_history_steps=1,
         max_episode_length=750,
         reset_grace_period=5,
         ref_respawn_offset=0.05,
@@ -196,4 +205,5 @@ def agent_config(
         ),
         num_steps=32,
         batch_size=args.batch_size if hasattr(args, "batch_size") else 16384,
+        training_max_steps=args.training_max_steps,
     )

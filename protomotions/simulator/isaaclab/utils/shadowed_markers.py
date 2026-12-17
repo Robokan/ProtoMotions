@@ -33,7 +33,7 @@ class ShadowedSphereMarkers:
         color: Sequence[float],
         radius: float = 1.0,
     ):
-        from pxr import Gf, Usd, UsdGeom  # noqa: PLC0415
+        from pxr import Gf, UsdGeom  # noqa: PLC0415
 
         self._Gf = Gf
         self.prim_path = sim_utils.get_next_free_prim_path(prim_path)

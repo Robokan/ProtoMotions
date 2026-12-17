@@ -18,10 +18,12 @@ import hashlib
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, Mapping, MutableMapping, Optional, Tuple, Union
 
 from filelock import FileLock
 
+from protomotions.assets import resolve_asset_root
 from protomotions.robot_configs.base import RobotAssetConfig
 
 # Process-local cache: avoids reconverting when multiple SceneCfg builds share
@@ -29,19 +31,8 @@ from protomotions.robot_configs.base import RobotAssetConfig
 _CONVERSION_CACHE: Dict[Tuple[Any, ...], str] = {}
 
 ConverterFactory = Callable[..., str]
-_MJCF_CONVERTER_CACHE_VERSION = "isaaclab3-d6-workaround-v3-textures"
-_DEFAULT_ASSET_ROOT = "protomotions/data/assets"
-
-
-def _resolve_asset_root(asset_root: Optional[Union[str, os.PathLike]] = None) -> Path:
-    """Resolve a configured asset root without requiring protomotions.assets."""
-    if asset_root and str(asset_root) != _DEFAULT_ASSET_ROOT:
-        return Path(asset_root)
-    configured_root = os.environ.get("PROTOMOTIONS_ASSET_ROOT")
-    if configured_root:
-        return Path(configured_root).expanduser().resolve()
-    # isaaclab/utils/mjcf_to_usd.py -> protomotions/data/assets
-    return Path(__file__).resolve().parents[3] / "data" / "assets"
+# "-textures": fork suffix; conversions also run sanitize + texture binding.
+_MJCF_CONVERTER_CACHE_VERSION = "isaaclab3-d6-marker-inertia-v3-textures"
 
 
 def _absolute_path(path: Union[os.PathLike, str]) -> str:
@@ -55,7 +46,7 @@ def resolve_robot_mjcf_path(asset: RobotAssetConfig) -> str:
         raise ValueError("RobotAssetConfig.asset_file_name must be set to an MJCF path")
     asset_file_name = Path(asset.asset_file_name).expanduser()
     if not asset_file_name.is_absolute():
-        asset_file_name = _resolve_asset_root(asset.asset_root) / asset_file_name
+        asset_file_name = resolve_asset_root(asset.asset_root) / asset_file_name
     return _absolute_path(asset_file_name)
 
 
@@ -195,8 +186,8 @@ def _mjcf_fingerprint(path: str) -> Optional[str]:
             return
 
         compiler = root.find("compiler")
-        mesh_dir = compiler.get("meshdir", "") if compiler is not None else ""
-        texture_dir = compiler.get("texturedir", "") if compiler is not None else ""
+        mesh_dir = (compiler.get("meshdir", "") if compiler is not None else "")
+        texture_dir = (compiler.get("texturedir", "") if compiler is not None else "")
         for element in root.iter():
             reference = element.get("file")
             if not reference:
@@ -267,7 +258,13 @@ def default_mjcf_converter_factory(**cfg_kwargs: Any) -> str:
 
     install_isaaclab_mjcf_d6_workaround()
 
-    converter = MjcfConverter(MjcfConverterCfg(**cfg_kwargs))
+    from protomotions.simulator.base_simulator.robot_mass_properties import prepare_robot_mjcf
+
+    with TemporaryDirectory(prefix="protomotions-robot-usd-") as directory:
+        prepared_path = prepare_robot_mjcf(cfg_kwargs["asset_path"], directory)
+        converter = MjcfConverter(
+            MjcfConverterCfg(**{**cfg_kwargs, "asset_path": prepared_path})
+        )
     return _absolute_path(converter.usd_path)
 
 
@@ -391,9 +388,18 @@ def sanitize_converted_mjcf_usd(usd_path: str) -> None:
     "could not find any bodies with contact reporter API". Flat pre-built
     USDs get the API on all bodies; this restores that parity.
     """
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+    from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdPhysics
 
-    stage = Usd.Stage.Open(usd_path)
+    try:
+        stage = Usd.Stage.Open(usd_path)
+    except Tf.ErrorException as error:
+        # Not a USD layer (e.g. an injected or dry-run converter's output):
+        # there is nothing to sanitize, and the conversion itself succeeded.
+        print(
+            f"[WARN] sanitize_converted_mjcf_usd: cannot open {usd_path} "
+            f"({type(error).__name__}); leaving it unsanitized"
+        )
+        return
     if stage is None:
         return
     for prim in stage.Traverse():

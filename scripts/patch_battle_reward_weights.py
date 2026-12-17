@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 The ProtoMotions Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Set battle reward weights on a run's pickled resolved config.
+"""Set battle reward weights on a run's resolved config bundle.
 
-RESUME reads resolved_configs.pt, not the experiment file, so an existing run's
-weights can only be changed here.
+RESUME reads the run's ``resolved_configs.json``, not the experiment file, so
+an existing run's weights can only be changed here.
 
 TWO THINGS THIS GETS RIGHT, both learned the hard way:
 
-1. Weights live in ``component.static_params['weight']``. Setting
-   ``component.weight`` creates a new attribute that MdpComponent never reads,
-   so the patch silently no-ops (cost a weekend, 2026-08).
+1. Weights live in ``component.meta.weight`` (a frozen ``RewardMeta``; the
+   patch swaps in a new one). Setting ``component.weight`` creates an
+   attribute nothing reads, so such a patch silently no-ops (cost a weekend,
+   2026-08). A weight of 0 is a deleted term (RewardMeta refuses it): the
+   patch removes the component instead.
 
 2. Verification reloads from disk AND diffs against
    ``default_battle_reward_components``. Confirming a value is merely *live*
@@ -25,11 +27,20 @@ TWO THINGS THIS GETS RIGHT, both learned the hard way:
 """
 
 import argparse
+import dataclasses
 from pathlib import Path
 
-import torch
-
 from protomotions.envs.battle.factories import default_battle_reward_components
+from protomotions.utils.experiment_configs import (
+    BUNDLE_FILENAME,
+    load_experiment_configs,
+    save_experiment_configs,
+)
+
+
+def _weight(component):
+    meta = getattr(component, "meta", None)
+    return None if meta is None else meta.weight
 
 
 def main():
@@ -46,59 +57,67 @@ def main():
         k, v = item.split("=", 1)
         overrides[k] = float(v)
 
-    defaults = {k: v.static_params.get("weight")
-                for k, v in default_battle_reward_components(1.0).items()}
+    default_components = default_battle_reward_components(1.0)
+    defaults = {k: _weight(v) for k, v in default_components.items()}
 
     run = Path(args.run_dir)
-    targets = [p for p in (run / "resolved_configs.pt",
-                           run / "resolved_configs_inference.pt") if p.exists()]
-    if not targets:
-        raise SystemExit(f"no resolved_configs*.pt under {run}")
+    path = run / BUNDLE_FILENAME
+    if not path.exists():
+        raise SystemExit(f"no {BUNDLE_FILENAME} under {run}")
 
-    for p in targets:
-        cfg = torch.load(p, map_location="cpu", weights_only=False)
-        comps = cfg["env"].reward_components
-        changes = []
-        for name, comp in comps.items():
-            cur = comp.static_params.get("weight")
-            want = overrides.get(name)
-            if want is None and args.sync_defaults:
-                want = defaults.get(name)
-            if want is None or cur == want:
-                continue
-            changes.append((name, cur, want))
-            if args.apply:
-                comp.static_params["weight"] = want
-
-        print(f"\n{p.name}:")
-        if not changes:
-            print("  no changes needed")
-        for name, cur, want in changes:
-            print(f"  {name:26s} {cur:9.1f} -> {want:9.1f}"
-                  + ("" if args.apply else "   (dry run)"))
-        if not args.apply:
+    configs = load_experiment_configs(path)
+    comps = configs.env.reward_components
+    changes = []
+    for name, comp in list(comps.items()):
+        cur = _weight(comp)
+        want = overrides.get(name)
+        if want is None and args.sync_defaults:
+            want = defaults.get(name)
+        if want is None or cur == want:
             continue
+        changes.append((name, cur, want))
+        if args.apply:
+            if want == 0.0:
+                del comps[name]
+            else:
+                comp.meta = dataclasses.replace(comp.meta, weight=want)
 
-        torch.save(cfg, p)
+    if args.sync_defaults:
+        # A deleted (zero-weighted) default term comes back at its default.
+        for name, comp in default_components.items():
+            if name not in comps:
+                changes.append((name, 0.0, defaults[name]))
+                if args.apply:
+                    comps[name] = comp
 
-        # Reload from disk and audit against the factory defaults.
-        chk = torch.load(p, map_location="cpu", weights_only=False)
-        live = chk["env"].reward_components
-        print("  verified on reload:")
-        bad = 0
-        for name in sorted(defaults):
-            if name not in live:
-                print(f"    {name:26s} MISSING from run"); bad += 1
-                continue
-            got = live[name].static_params.get("weight")
-            dflt = defaults[name]
-            mark = "" if got == dflt else f"  <-- differs from default {dflt:.1f}"
-            if got != dflt:
-                bad += 1
-            print(f"    {name:26s} {got:9.1f}{mark}")
-        # A deliberate divergence is fine, but it must be visible.
-        print(f"  {bad} weight(s) differ from factory defaults"
-              + (" -- confirm each is intentional" if bad else ""))
+    print(f"\n{path.name}:")
+    if not changes:
+        print("  no changes needed")
+    for name, cur, want in changes:
+        print(f"  {name:26s} {cur:9.1f} -> {want:9.1f}"
+              + ("" if args.apply else "   (dry run)"))
+    if not args.apply:
+        return
+
+    save_experiment_configs(configs, run)
+
+    # Reload from disk and audit against the factory defaults.
+    live = load_experiment_configs(path).env.reward_components
+    print("  verified on reload:")
+    bad = 0
+    for name in sorted(defaults):
+        if name not in live:
+            print(f"    {name:26s} MISSING from run"); bad += 1
+            continue
+        got = _weight(live[name])
+        dflt = defaults[name]
+        mark = "" if got == dflt else f"  <-- differs from default {dflt:.1f}"
+        if got != dflt:
+            bad += 1
+        print(f"    {name:26s} {got:9.1f}{mark}")
+    # A deliberate divergence is fine, but it must be visible.
+    print(f"  {bad} weight(s) differ from factory defaults"
+          + (" -- confirm each is intentional" if bad else ""))
 
 
 if __name__ == "__main__":

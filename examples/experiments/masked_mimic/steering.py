@@ -42,7 +42,6 @@ import argparse
 import os
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 
@@ -254,19 +253,10 @@ def agent_config(
     return _transformer().agent_config(robot_config, env_config, args)
 
 
-def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
     """Install the steering task on the checkpoint's frozen env config.
 
-    This is the ONLY hook inference_agent.py calls on an experiment file --
+    This is the ONLY hook launch/inference.py calls on an experiment file --
     env_config() above is for train_agent.py -- so the swap has to happen
     here, not there.
 
@@ -274,6 +264,7 @@ def apply_inference_overrides(
     those pin each env to a clip and end the episode with it, which is the
     opposite of what this experiment is for.
     """
+    env_cfg = configs.env
     if env_cfg is None:
         return
 
@@ -289,7 +280,7 @@ def apply_inference_overrides(
     from protomotions.envs.steering.gamepad import find_gamepad
 
     _log = _logging.getLogger(__name__)
-    cmd = env_cfg.control_components.get("steering_cmd")
+    cmd = (env_cfg.control_components or {}).get("steering_cmd")
     if cmd is not None and not getattr(args, "command_source", None):
         # Probe the device rather than trusting that a js* node exists: this
         # machine's js0 is an "ASRock LED Controller" whose axes rest pinned

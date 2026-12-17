@@ -26,10 +26,12 @@ instead of pivoting. Seven different reshapings of the target failed to move
 that band, which is what pointed at the training distribution rather than the
 task.
 
-0.4 lifts single-body samples from 5.6% to roughly 20%. Deliberately not
-higher, and deliberately not fixed_conditioning pinned to base_link: the point
-is to make root-only a case the student knows, not the only case it knows.
-MaskedMimic still has to serve dense conditioning for everything else.
+0.4 lifted single-body samples from 5.6% to roughly 20% under the OLD sampler
+(force_small_num_conditioned_bodies_prob). Deliberately not higher, and
+deliberately not fixed_conditioning pinned to base_link: the point is to make
+root-only a case the student knows, not the only case it knows. MaskedMimic
+still has to serve dense conditioning for everything else. See SPARSE_PROB
+for what the knob means on the rewritten sampler.
 
 WARM START, not a fresh run: the masking knobs are env-side, so the network
 and every observation width are unchanged and v4's weights stay valid. Warm
@@ -57,12 +59,21 @@ import argparse
 import os
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 
-# Single-body samples go from 5.6% to ~20% of the diet.
-SPARSE_PROB = 0.4
+# The sparse profile's share of episodes. The masking sampler was rewritten
+# upstream: force_small_num_conditioned_bodies_prob is gone, and body masks now
+# follow a per-episode dense/intermediate/sparse profile
+# (MaskedMimicControlConfig.target_profile_probabilities, shipped (0.2, 0.6,
+# 0.2)). A SPARSE episode conditions exactly one body (on one visible frame),
+# an intermediate one 1..N-1 bodies uniformly, a dense one all of them. The
+# shipped weights already put roughly 22% of episodes on a single body -- the
+# ~20% this recipe was written to reach under the old sampler (0.4 of the old
+# knob) -- so this flag now sets the sparse share directly. Default 0.2 =
+# upstream's shipped mix, which hits the documented ~20% target; 0.4 under the
+# new sampler would mean ~42% single-body episodes, twice that target.
+SPARSE_PROB = 0.2
 
 
 def _transformer():
@@ -79,9 +90,10 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser):
     _transformer().additional_experiment_arguments(parser)
     parser.add_argument(
         "--sparse-conditioning-prob", type=float, default=SPARSE_PROB,
-        help="force_small_num_conditioned_bodies_prob. The shipped default is "
-             "0.1, which leaves the single-body case at 5.6% of samples and "
-             "base_link-only at 0.43%.")
+        help="Share of SPARSE episodes (one conditioned body, one visible "
+             "frame) in target_profile_probabilities; the rest keep the "
+             "shipped 1:3 dense:intermediate split. transformer.py ships 0.2 "
+             "(~22%% single-body episodes).")
 
 
 def terrain_config(args):
@@ -100,25 +112,31 @@ def agent_config(robot_config: RobotConfig, env_config: EnvConfig, args):
     return _transformer().agent_config(robot_config, env_config, args)
 
 
+def sparse_profile_probabilities(prob: float):
+    """Dense/intermediate/sparse weights with the sparse profile at ``prob``.
+
+    The rest keeps transformer.py's 1:3 dense:intermediate split.
+    """
+    if not 0.0 <= prob <= 1.0:
+        raise ValueError(f"--sparse-conditioning-prob must be in [0, 1], got {prob}")
+    rest = 1.0 - prob
+    return (0.25 * rest, 0.75 * rest, prob)
+
+
 def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     cfg = _transformer().env_config(robot_cfg, args)
     prob = getattr(args, "sparse_conditioning_prob", SPARSE_PROB)
-    cfg.control_components["masked_mimic"].force_small_num_conditioned_bodies_prob = (
-        prob
-    )
+    mm = cfg.control_components["masked_mimic"]
+    shipped = tuple(mm.target_profile_probabilities)
+    mm.target_profile_probabilities = sparse_profile_probabilities(prob)
+    mm.validate()
     print(
-        f"[sparse] force_small_num_conditioned_bodies_prob = {prob} "
-        f"(transformer.py ships 0.1)",
+        f"[sparse] target_profile_probabilities = "
+        f"{mm.target_profile_probabilities} (transformer.py ships {shipped})",
         flush=True,
     )
     return cfg
 
 
-def apply_inference_overrides(
-    robot_cfg, simulator_cfg, env_cfg, agent_cfg, terrain_cfg,
-    motion_lib_cfg, scene_lib_cfg, args,
-):
-    _transformer().apply_inference_overrides(
-        robot_cfg, simulator_cfg, env_cfg, agent_cfg, terrain_cfg,
-        motion_lib_cfg, scene_lib_cfg, args,
-    )
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
+    _transformer().apply_inference_overrides(configs, args)
