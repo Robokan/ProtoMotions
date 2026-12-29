@@ -3,9 +3,12 @@
 
 """Typed context view for two-character battle tasks.
 
-Populated by :class:`protomotions.envs.battle.control.BattleControl` via
-``populate_context`` and consumed by the battle observation / reward /
-termination kernels through ``EnvContext.battle.<field>`` paths.
+Published by :class:`protomotions.envs.battle.control.BattleControl` (and by
+the combat-SFT placeholder :class:`~protomotions.envs.battle.virtual_opponent.
+VirtualOpponentControl`) through ``publish()`` as ``battle.<field>`` paths, and
+consumed by the battle observation / reward / termination kernels through
+``EnvContext.battle.<field>`` (the namespace is hung on ``EnvContext`` with
+``control_namespace(BattleContext)`` in ``context_views.py``).
 
 Pairing convention: with ``2N`` environments, env ``i`` fights env
 ``(i + N) % 2N``. All tensors here are laid out per-env (length ``2N``) with
@@ -67,64 +70,45 @@ class BattleContext:
     # Match outcome, stamped on the step the match ends (else zero)
     win_signal: Tensor = FieldPath()  # [2N] +1 win / -1 loss / 0 otherwise
     match_ended: Tensor = FieldPath()  # [2N] bool
+    # The decisive subset of match_ended (KO, ring-out): a true termination
+    # with no value bootstrap. A timeout points decision ends the match
+    # without it (a truncation).
+    match_terminal: Tensor = FieldPath()  # [2N] bool
 
     # Arena
     arena_center: Tensor = FieldPath()  # [2N, 2] world XY of this match's arena
     arena_half_size: float = FieldPath()  # scalar, half side length in meters
 
-    def __init__(
-        self,
-        opp_root_pos: Tensor,
-        opp_root_rot: Tensor,
-        opp_root_vel: Tensor,
-        opp_root_ang_vel: Tensor,
-        opp_key_body_pos: Tensor,
-        opp_key_body_vel: Tensor,
-        head_pos: Tensor,
-        head_rot: Tensor,
-        opp_head_pos: Tensor,
-        health: Tensor,
-        opp_health: Tensor,
-        downed: Tensor,
-        opp_downed: Tensor,
-        round_time_left: Tensor,
-        idle_time: Tensor,
-        hit_energy_dealt: Tensor,
-        hit_energy_taken: Tensor,
-        strike_diversity_bonus: Tensor,
-        kick_attempt_bonus: Tensor,
-        facing: Tensor,
-        facing_delta: Tensor,
-        win_signal: Tensor,
-        match_ended: Tensor,
-        arena_center: Tensor,
-        arena_half_size: float,
-    ):
-        self.opp_root_pos = opp_root_pos
-        self.opp_root_rot = opp_root_rot
-        self.opp_root_vel = opp_root_vel
-        self.opp_root_ang_vel = opp_root_ang_vel
-        self.opp_key_body_pos = opp_key_body_pos
-        self.opp_key_body_vel = opp_key_body_vel
-        self.head_pos = head_pos
-        self.head_rot = head_rot
-        self.opp_head_pos = opp_head_pos
-        self.health = health
-        self.opp_health = opp_health
-        self.downed = downed
-        self.opp_downed = opp_downed
-        self.round_time_left = round_time_left
-        self.idle_time = idle_time
-        self.hit_energy_dealt = hit_energy_dealt
-        self.hit_energy_taken = hit_energy_taken
-        self.strike_diversity_bonus = strike_diversity_bonus
-        self.kick_attempt_bonus = kick_attempt_bonus
-        self.facing = facing
-        self.facing_delta = facing_delta
-        self.win_signal = win_signal
-        self.match_ended = match_ended
-        self.arena_center = arena_center
-        self.arena_half_size = arena_half_size
 
 
-__all__ = ["BattleContext"]
+# Every name the namespace declares, in declaration order: a battle control's
+# publish() must return all of them (none is ``requires=``-tagged).
+BATTLE_FIELDS = tuple(
+    name for name, value in vars(BattleContext).items() if isinstance(value, FieldPath)
+)
+
+
+def battle_publish(values: dict, env_ids: Optional[Tensor]) -> dict:
+    """``{"battle.<name>": value}`` for every declared field, sliced to ``env_ids``.
+
+    ``values`` maps each name of :data:`BATTLE_FIELDS` to its all-env value;
+    tensors are sliced to the rows (None: every env), scalars pass through.
+    A missing or extra name raises, naming it.
+    """
+    missing = sorted(set(BATTLE_FIELDS) - set(values))
+    extra = sorted(set(values) - set(BATTLE_FIELDS))
+    if missing or extra:
+        raise KeyError(
+            f"battle publish: missing {missing}, undeclared {extra} "
+            "(see envs/battle/context.py)"
+        )
+    out = {}
+    for name in BATTLE_FIELDS:
+        value = values[name]
+        if env_ids is not None and isinstance(value, Tensor):
+            value = value[env_ids]
+        out[f"battle.{name}"] = value
+    return out
+
+
+__all__ = ["BATTLE_FIELDS", "BattleContext", "battle_publish"]

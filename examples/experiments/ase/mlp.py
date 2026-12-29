@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 from protomotions.agents.ase.config import ASEAgentConfig
+
+from protomotions.utils.experiment_configs import ExperimentConfigs
 import argparse
-import re
 
 # Historical steps for discriminator reference observations
 HISTORY_STEPS = 8
@@ -26,23 +26,9 @@ def _disc_body_ids(robot_cfg: RobotConfig):
 
     The POLICY still senses every body (max_coords_obs is untouched).
     """
-    subset = getattr(robot_cfg, "disc_bodies_subset", None)
-    if not subset:
-        return None
-    names = list(robot_cfg.kinematic_info.body_names)
-    missing = [b for b in subset if b not in names]
-    if missing:
-        raise ValueError(
-            f"disc_bodies_subset names bodies that do not exist on "
-            f"{type(robot_cfg).__name__}: {missing}")
-    # The list is EXPLICIT -- digit tips included by name. It used to append
-    # them with a regex for the raptor's Index/Middle/Ring3, which silently
-    # matched nothing on the tiger (whose tips are Digit<n>2), leaving every
-    # tiger toe unjudged. A body the discriminator cannot see is one the
-    # policy is free to exploit: hiding the raptor's digits taught the first
-    # walker to plant its fingertips for free support.
-    return sorted({0} | {names.index(b) for b in subset})
+    from examples.experiments.amp.mlp import _disc_body_ids as amp_disc_body_ids
 
+    return amp_disc_body_ids(robot_cfg)
 
 
 # Robots that exist (or are being built) in hardware: their ASE actor defaults
@@ -90,8 +76,9 @@ def deployable_actor_obs(cfg) -> None:
             swap(inner)
 
     swap(cfg.model.actor)
-    if "reduced_coords_obs" not in cfg.model.in_keys:
-        cfg.model.in_keys = list(cfg.model.in_keys) + ["reduced_coords_obs"]
+    # The model's in_keys/out_keys are derived from its component configs:
+    # re-derive them after the actor's keys changed.
+    cfg.model.__post_init__()
 
 
 def terrain_config(args: argparse.Namespace):
@@ -105,7 +92,7 @@ def scene_lib_config(args: argparse.Namespace):
     """Build scene library configuration."""
     from protomotions.components.scene_lib import SceneLibConfig
 
-    scene_file = args.scenes_file if hasattr(args, "scenes_file") else None
+    scene_file = args.scenes_file
     return SceneLibConfig(scene_file=scene_file)
 
 
@@ -119,26 +106,32 @@ def motion_lib_config(args: argparse.Namespace):
 def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     """Build environment configuration (training defaults).
     
-    Uses factory functions from protomotions.envs.component_factories for common components.
+    Binds the observation kernels with ``MdpComponent.from_kernel``.
     """
     from protomotions.envs.motion_manager.config import MotionManagerConfig
     from protomotions.envs.action import make_pd_action_config
-    from protomotions.envs.component_factories import (
-        max_coords_obs_factory,
-        historical_max_coords_obs_factory,
-        pow_rew_factory,
+    from protomotions.envs.mdp_component import MdpComponent
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
     )
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_max_coords_from_state,
+    )
+    from protomotions.envs.rewards.meta import RewardMeta
+    from protomotions.envs.rewards.regularization import compute_pow_rew
 
     # Observation components configuration
     observation_components = {
         # Humanoid self-observations (current state)
-        "max_coords_obs": max_coords_obs_factory(
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations,
             local_obs=True,
             root_height_obs=True,
             observe_contacts=False,
         ),
         # Historical observations for AMP/ASE discriminator (from StateHistoryBuffer)
-        "historical_max_coords_obs": historical_max_coords_obs_factory(
+        "historical_max_coords_obs": MdpComponent.from_kernel(
+            compute_historical_max_coords_from_state,
             local_obs=True,
             root_height_obs=True,
             observe_contacts=False,
@@ -147,15 +140,17 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         ),
     }
 
-    # Mechanical power penalty (|τ·q̇|): nudges get-ups / thrashing toward
+    # Mechanical power penalty (|tau.qd|): nudges get-ups / thrashing toward
     # cheaper motions. Needs a non-zero agent task_reward_w to affect PPO.
     reward_components = {
-        "pow_rew": pow_rew_factory(weight=-1e-5, min_value=-0.5),
+        "pow_rew": MdpComponent.from_kernel(
+            compute_pow_rew,
+            meta=RewardMeta(weight=-1e-5, min_value=-0.5),
+        ),
     }
 
     env_config: EnvConfig = EnvConfig(
         max_episode_length=300,  # Training default (eval override applied automatically)
-        num_state_history_steps=HISTORY_STEPS,  # Historical obs for AMP/ASE discriminator
         observation_components=observation_components,
         reward_components=reward_components,
         action_config=make_pd_action_config(robot_cfg),
@@ -166,24 +161,33 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
 
     roll_deg = float(getattr(args, "roll_term_deg", 0.0) or 0.0)
     if roll_deg > 0.0:
-        from protomotions.envs.component_factories import rolled_over_term_factory
+        from protomotions.envs.terminations.base import rolled_over_termination
+        from protomotions.envs.terminations.rule import TerminationRule
 
         # A physical kill, independent of the discriminator: on its back is a
         # state the corpus never contains, so the style reward has no opinion
         # worth acting on there. The env suppresses this during the get-up
         # recovery window (termination_components are gated on
         # recovery_counter <= 0), so fallen starts keep their full window.
-        env_config.termination_components["rolled_over"] = rolled_over_term_factory(
-            max_tilt_deg=roll_deg
+        env_config.termination_components["rolled_over"] = TerminationRule(
+            MdpComponent.from_kernel(
+                rolled_over_termination, max_tilt_deg=roll_deg, min_progress=5
+            )
         )
 
     if wants_deployable_obs(args):
-        from protomotions.envs.component_factories import reduced_coords_obs_factory
+        from protomotions.envs.obs.humanoid import (
+            compute_humanoid_reduced_coords_observations,
+        )
 
         # Real-robot sensing for the actor; max_coords_obs stays for the
         # critic and the discriminator's style judgement.
         env_config.observation_components["reduced_coords_obs"] = (
-            reduced_coords_obs_factory(root_height_obs=False, root_vel_obs=False)
+            MdpComponent.from_kernel(
+                compute_humanoid_reduced_coords_observations,
+                root_height_obs=False,
+                root_vel_obs=False,
+            )
         )
 
     return env_config
@@ -208,7 +212,7 @@ def agent_config(
     )
     from protomotions.agents.amp.config import AMPParametersConfig
     from protomotions.agents.ase.config import ASEModelConfig
-    from protomotions.envs.obs import compute_historical_max_coords_from_motion_lib
+    from protomotions.envs.obs.humanoid_historical import compute_historical_max_coords_from_motion_lib
     from protomotions.envs.mdp_component import MdpComponent
 
     conditional_discriminator = False
@@ -228,7 +232,6 @@ def agent_config(
         actor_logstd=-2.9,
         in_keys=["max_coords_obs", "latents"],
         mu_model=ModuleContainerConfig(
-            in_keys=["max_coords_obs", "latents"],
             out_keys=["actor_trunk_out"],
             models=[
                 ModuleContainerConfig(
@@ -305,7 +308,7 @@ def agent_config(
             + (["latents"] if not conditional_discriminator else []),
             out_keys=["disc_logits", "mi_enc_output"],
             models=[  # Models in the sequential module
-                # Trunk: process historical_max_coords_obs_factory to features
+                # Trunk: process historical max-coords observations to features
                 MLPWithConcatConfig(
                     in_keys=["historical_max_coords_obs"],
                     normalize_obs=True,
@@ -404,17 +407,6 @@ def agent_config(
 
     agent_config: ASEAgentConfig = ASEAgentConfig(
         model=ASEModelConfig(
-            in_keys=["max_coords_obs", "historical_max_coords_obs", "latents"],
-            out_keys=[
-                "action",
-                "mean_action",
-                "neglogp",
-                "value",
-                "disc_logits",
-                "mi_enc_output",
-                "disc_value",
-                "mi_value",
-            ],
             actor=actor_config,
             critic=critic_config,
             discriminator=discriminator_encoder_config,
@@ -471,34 +463,22 @@ def agent_config(
 
 
 def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
-    """Apply evaluation-specific overrides."""
-    # Reuse the amp apply_inference_overrides function
-    from protomotions.utils.config_utils import (
-        import_experiment_relative_eval_overrides,
+    configs: ExperimentConfigs, args: argparse.Namespace
+) -> None:
+    """AMP's hook, then the ASE viewing default.
+
+    ASE viewing default (per Eric): spawn from a random time inside a random
+    clip on every reset, not the clip's first frame (init_start_prob 1.0 =
+    always initial pose; 0.0 = always random time).
+    """
+    from examples.experiments.amp.mlp import (
+        apply_inference_overrides as amp_apply_inference_overrides,
     )
 
-    apply_inference_overrides_fn = import_experiment_relative_eval_overrides(
-        "../amp/mlp.py"
-    )
-    apply_inference_overrides_fn(robot_cfg, simulator_cfg, env_cfg, agent_cfg, terrain_cfg, motion_lib_cfg, scene_lib_cfg, args)
-
-    # ASE viewing default (per Eric): spawn from a random time inside a random
-    # clip on every reset, not the clip's first frame (AMP's override above
-    # sets 1.0 = always initial pose; 0.0 = always random time).
-    if env_cfg is not None and hasattr(env_cfg, "motion_manager"):
-        if hasattr(env_cfg.motion_manager, "init_start_prob"):
-            env_cfg.motion_manager.init_start_prob = 0.0
-        if hasattr(env_cfg.motion_manager, "resample_on_reset"):
-            env_cfg.motion_manager.resample_on_reset = True
+    amp_apply_inference_overrides(configs, args)
+    motion_manager = configs.env.motion_manager
+    motion_manager.init_start_prob = 0.0
+    motion_manager.resample_on_reset = True
 
 
 def additional_experiment_arguments(parser):
@@ -547,3 +527,5 @@ def additional_experiment_arguments(parser):
         help="Override discriminator_reward_threshold (0 disables the style "
              "kill entirely -- required for warm starts from a CONVERGED "
              "disc, whose reward floor sits under any useful threshold).")
+
+

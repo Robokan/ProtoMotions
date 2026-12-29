@@ -16,15 +16,15 @@ frames, then stops. It is the eyes-on step before a recorder exists.
 
 import os
 from dataclasses import dataclass
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Dict, Optional
 
 from torch import Tensor
 
-from protomotions.envs.context_views import EnvContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
+from protomotions.envs.control.chase_world import ChaseWorld
+from protomotions.envs.control.task_inputs import TaskInputs
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
 
 
 @dataclass
@@ -38,7 +38,8 @@ class CameraProbeConfig(ControlComponentConfig):
     # Stop after this many saves per camera; a chase runs for hours and the
     # point is a handful of frames to look at, not a dataset.
     max_frames: int = 12
-    # Name of a CameraEye component, or None. Set, each save is two PNGs:
+    # Whether a CameraEye is in play (its name, kept for older bundles; the
+    # eye is the chase world's "eye"), or None. Set, each save is two PNGs:
     # the eye's crop (what the student is shown) and the full frame with
     # the crop window outlined.
     eye_component: Optional[str] = None
@@ -51,26 +52,29 @@ class CameraProbe(ControlComponent):
 
     config: CameraProbeConfig
 
-    def __init__(self, config: CameraProbeConfig, env: "BaseEnv"):
-        super().__init__(config, env)
+    def __init__(self, config: CameraProbeConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        self._world = ChaseWorld.of(inputs)
         self._steps = 0
         self._saved = 0
         self._announced = False
 
-    def reset(self, env_ids: Tensor):
-        pass
-
-    def populate_context(self, ctx: EnvContext) -> None:
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
         """Measurement only: publishes nothing."""
+        return {}
 
-    def step(self):
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        self._probe()
+        return {}
+
+    def _probe(self) -> None:
         self._steps += 1
         if self.config.every_steps <= 0 or self._saved >= self.config.max_frames:
             return
         if self._steps % self.config.every_steps != 0:
             return
 
-        images = self.env.simulator.get_camera_images(self.config.data_type)
+        images = self._world.camera_images(self.config.data_type)
         if not images:
             if not self._announced:
                 print(
@@ -87,7 +91,7 @@ class CameraProbe(ControlComponent):
         os.makedirs(self.config.out_dir, exist_ok=True)
         eye = None
         if self.config.eye_component:
-            eye = self.env.control_manager.components.get(self.config.eye_component)
+            eye = self._world.peer("eye", required=False)
         for name, batch in images.items():
             frame = batch[self.config.env_id].detach().cpu().numpy()
             if frame.ndim == 3 and frame.shape[-1] == 4:

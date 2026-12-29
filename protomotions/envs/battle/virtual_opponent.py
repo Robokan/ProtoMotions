@@ -18,17 +18,18 @@ scalars are neutral (full health, not downed, no hits).
 """
 
 from dataclasses import dataclass, field
-from typing import List, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 import torch
 from torch import Tensor
 
-from protomotions.envs.battle.context import BattleContext
+from protomotions.envs.battle.context import battle_publish
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
+from protomotions.envs.control.task_inputs import TaskInputs
 from protomotions.utils import rotations
 
 if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
+    from protomotions.simulator.base_simulator.simulator_state import RobotState
 
 
 @dataclass
@@ -72,40 +73,55 @@ class VirtualOpponentControlConfig(ControlComponentConfig):
 
 
 class VirtualOpponentControl(ControlComponent):
-    """Synthesizes a BattleContext-compatible placeholder opponent."""
+    """Synthesizes a BattleContext-compatible placeholder opponent.
 
-    def __init__(self, config: VirtualOpponentControlConfig, env: "BaseEnv"):
-        super().__init__(config, env)
+    Reads only its ``TaskInputs`` and the robot state the env hands to
+    ``reset_rows`` / ``advance``; publishes every ``battle.*`` name (neutral
+    fight scalars, the placeholder's pose and key bodies).
+    """
+
+    namespaces = ("battle",)
+
+    def __init__(self, config: VirtualOpponentControlConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
         self.config: VirtualOpponentControlConfig = config
 
-        num_envs = env.num_envs
-        device = env.device
-        self._opp_pos = torch.zeros(num_envs, 3, device=device)
-        self._opp_rot = torch.zeros(num_envs, 4, device=device)
-        self._opp_rot[:, 3] = 1.0  # identity (w-last)
-        self._rejitter_at = torch.zeros(num_envs, dtype=torch.long, device=device)
-        self._arena_center = torch.zeros(num_envs, 2, device=device)
-        self._template = torch.tensor(
-            config.key_body_template, dtype=torch.float, device=device
+        num_envs = inputs.num_envs
+        device = inputs.device
+        reg = self.state
+        identity = torch.tensor([0.0, 0.0, 0.0, 1.0])
+        self._opp_pos = reg.add("opp_pos", (3,), torch.float, 0.0)
+        self._opp_rot = reg.add("opp_rot", (4,), torch.float, identity)  # w-last
+        self._rejitter_at = reg.add("rejitter_at", (), torch.long, 0)
+        self._arena_center = reg.add("arena_center", (2,), torch.float, 0.0)
+        # The character's head pose, cached from the state the env hands over
+        # (publish never reads the robot).
+        self._head_pos = reg.add("head_pos", (3,), torch.float, 0.0)
+        self._head_rot = reg.add("head_rot", (4,), torch.float, identity)
+        self._template = reg.constant(
+            "key_body_template",
+            torch.tensor(config.key_body_template, dtype=torch.float, device=device),
         )
-        self._zeros = torch.zeros(num_envs, device=device)
-        self._ones = torch.ones(num_envs, device=device)
+        self._zeros = reg.constant("zeros", torch.zeros(num_envs, device=device))
+        self._ones = reg.constant("ones", torch.ones(num_envs, device=device))
+        self._false = reg.constant(
+            "false", torch.zeros(num_envs, dtype=torch.bool, device=device)
+        )
 
         from protomotions.envs.battle.hit_state import resolve_body_ids
 
         self._head_body_id = int(
             resolve_body_ids(
-                [config.head_body_name], env.robot_config.kinematic_info.body_names
+                [config.head_body_name], inputs.robot.kinematic_info.body_names
             )[0]
         )
 
-    def _place_opponent(self, env_ids: Tensor) -> None:
+    def _place_opponent(self, env_ids: Tensor, root_pos: Tensor, root_rot: Tensor):
+        """Place the placeholder for ``env_ids`` given their roots (rows aligned)."""
         cfg = self.config
         n = len(env_ids)
-        device = self.env.device
-        state = self.env.simulator.get_root_state()
-        root_pos = state.root_pos[env_ids]
-        root_rot = state.root_rot[env_ids]
+        device = self.inputs.device
+        gen = self.inputs.generator
 
         # Bearing of the character's FACE (not calc_heading's +x convention:
         # SOMA faces body-frame -y; +x points out the ear). Compute the yaw of
@@ -115,8 +131,10 @@ class VirtualOpponentControl(ControlComponent):
         ).expand(n, 3)
         face_dir = rotations.quat_rotate(root_rot, gaze_axis, True)
         heading = torch.atan2(face_dir[:, 1], face_dir[:, 0])
-        bearing = heading + (torch.rand(n, device=device) * 2.0 - 1.0) * cfg.bearing_jitter
-        rng = cfg.range_min + torch.rand(n, device=device) * (
+        bearing = heading + (
+            torch.rand(n, device=device, generator=gen) * 2.0 - 1.0
+        ) * cfg.bearing_jitter
+        rng = cfg.range_min + torch.rand(n, device=device, generator=gen) * (
             cfg.range_max - cfg.range_min
         )
 
@@ -129,39 +147,44 @@ class VirtualOpponentControl(ControlComponent):
         face_theta = bearing + torch.pi
         axis = torch.zeros(n, 3, device=device)
         axis[:, 2] = 1.0
-        self._opp_rot[env_ids] = rotations.quat_from_angle_axis(
-            face_theta, axis, True
-        )
+        self._opp_rot[env_ids] = rotations.quat_from_angle_axis(face_theta, axis, True)
 
         steps = torch.randint(
             cfg.rejitter_steps_min,
             cfg.rejitter_steps_max + 1,
             (n,),
             device=device,
+            generator=gen,
         )
-        self._rejitter_at[env_ids] = self.env.progress_buf[env_ids] + steps
+        self._rejitter_at[env_ids] = self.inputs.clock.progress_buf[env_ids] + steps
 
-    def reset(self, env_ids: Tensor):
+    def _cache_head(self, state: "RobotState", rows) -> None:
+        self._head_pos[rows] = state.rigid_body_pos[:, self._head_body_id]
+        self._head_rot[rows] = state.rigid_body_rot[:, self._head_body_id]
+
+    def reset_rows(self, env_ids: Tensor, state: "RobotState") -> None:
         if len(env_ids) == 0:
             return
-        self._place_opponent(env_ids)
-        root_pos = self.env.simulator.get_root_state().root_pos[env_ids]
+        super().reset_rows(env_ids, state)
+        root_pos, root_rot = state.rigid_body_pos[:, 0], state.rigid_body_rot[:, 0]
+        self._place_opponent(env_ids, root_pos, root_rot)
         self._arena_center[env_ids] = root_pos[:, :2]
+        self._cache_head(state, env_ids)
 
-    def step(self):
-        due = self.env.progress_buf >= self._rejitter_at
+    def advance(self, state: "RobotState") -> Dict[str, Tensor]:
+        self._cache_head(state, slice(None))
+        due = self.inputs.clock.progress_buf >= self._rejitter_at
         env_ids = due.nonzero(as_tuple=False).flatten()
         if len(env_ids) > 0:
-            self._place_opponent(env_ids)
+            self._place_opponent(
+                env_ids,
+                state.rigid_body_pos[env_ids, 0],
+                state.rigid_body_rot[env_ids, 0],
+            )
+        return {}
 
-    def check_resets_and_terminations(self) -> Tuple[Tensor, Tensor]:
-        device = self.env.device
-        num_envs = self.env.num_envs
-        zeros = torch.zeros(num_envs, dtype=torch.bool, device=device)
-        return zeros, zeros.clone()
-
-    def populate_context(self, ctx) -> None:
-        num_envs = self.env.num_envs
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
+        num_envs = self.inputs.num_envs
         opp_rot = self._opp_rot
 
         # Key bodies: template offsets rotated by the opponent's yaw
@@ -172,39 +195,42 @@ class VirtualOpponentControl(ControlComponent):
             num_envs, k, 3
         ) + self._opp_pos.unsqueeze(1)
 
+        clock = self.inputs.clock
         time_left = (
-            1.0 - self.env.progress_buf.float() / max(self.env.max_episode_length, 1)
+            1.0 - clock.progress_buf.float() / max(clock.max_episode_length, 1)
         ).clamp(0.0, 1.0)
 
-        robot_state = self.env.simulator.get_robot_state()
-
-        ctx.battle = BattleContext(
-            opp_root_pos=self._opp_pos,
-            opp_root_rot=opp_rot,
-            opp_root_vel=torch.zeros_like(self._opp_pos),
-            opp_root_ang_vel=torch.zeros_like(self._opp_pos),
-            opp_key_body_pos=key_pos,
-            opp_key_body_vel=torch.zeros_like(key_pos),
-            head_pos=robot_state.rigid_body_pos[:, self._head_body_id],
-            head_rot=robot_state.rigid_body_rot[:, self._head_body_id],
-            opp_head_pos=key_pos[:, 0],
-            health=self._ones,
-            opp_health=self._ones,
-            downed=self._zeros,
-            opp_downed=self._zeros,
-            round_time_left=time_left,
-            idle_time=self._zeros,
-            hit_energy_dealt=self._zeros,
-            hit_energy_taken=self._zeros,
-            strike_diversity_bonus=self._zeros,
-            facing=self._zeros,
-            facing_delta=self._zeros,
-            win_signal=self._zeros,
-            match_ended=torch.zeros(
-                num_envs, dtype=torch.bool, device=self.env.device
-            ),
-            arena_center=self._arena_center,
-            arena_half_size=self.config.arena_size / 2.0,
+        zeros = self._zeros
+        return battle_publish(
+            {
+                "opp_root_pos": self._opp_pos,
+                "opp_root_rot": opp_rot,
+                "opp_root_vel": torch.zeros_like(self._opp_pos),
+                "opp_root_ang_vel": torch.zeros_like(self._opp_pos),
+                "opp_key_body_pos": key_pos,
+                "opp_key_body_vel": torch.zeros_like(key_pos),
+                "head_pos": self._head_pos,
+                "head_rot": self._head_rot,
+                "opp_head_pos": key_pos[:, 0],
+                "health": self._ones,
+                "opp_health": self._ones,
+                "downed": zeros,
+                "opp_downed": zeros,
+                "round_time_left": time_left,
+                "idle_time": zeros,
+                "hit_energy_dealt": zeros,
+                "hit_energy_taken": zeros,
+                "strike_diversity_bonus": zeros,
+                "kick_attempt_bonus": zeros,
+                "facing": zeros,
+                "facing_delta": zeros,
+                "win_signal": zeros,
+                "match_ended": self._false,
+                "match_terminal": self._false,
+                "arena_center": self._arena_center,
+                "arena_half_size": self.config.arena_size / 2.0,
+            },
+            env_ids,
         )
 
 

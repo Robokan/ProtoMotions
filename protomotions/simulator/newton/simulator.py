@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 import torch
 import numpy as np
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
-from protomotions.simulator.base_simulator.simulator import Simulator
+from protomotions.assets import resolve_asset_root
+
+from protomotions.simulator.base_simulator.simulator import (
+    Simulator,
+    convert_linear_velocity_reference,
+)
+from protomotions.utils.rotations import quat_rotate
 from protomotions.simulator.base_simulator.config import (
     MarkerState,
     VisualizationMarkerConfig,
@@ -22,17 +27,26 @@ from protomotions.simulator.base_simulator.simulator_state import (
     ResetState,
 )
 from protomotions.simulator.newton.config import NewtonSimulatorConfig
+from protomotions.simulator.newton.joint_mapping import builder_joint_mapping
 from protomotions.simulator.newton.contact_utils import (
-    get_contact_sensor_body_patterns,
-    validate_contact_sensor_match,
+    contact_force_matrix,
+    resolve_world_body_indices,
+    resolve_world_projectile_indices,
+    shape_axes,
+)
+from protomotions.simulator.base_simulator.utils import (
+    get_friction_bucket_count,
+    get_friction_table,
+    scale_inertia_for_mass_change,
+)
+from protomotions.simulator.newton.randomization_utils import (
+    move_friction_tables_to_device,
 )
 import warp as wp
 import newton
 from newton import JointTargetMode
 from newton.selection import ArticulationView
-from newton.sensors import SensorContact
 from newton.solvers import SolverNotifyFlags
-import copy
 import logging
 
 log = logging.getLogger(__name__)
@@ -116,25 +130,36 @@ class NewtonSimulator(Simulator):
 
         self._register_custom_user_interface_keys(custom_key_handlers or {})
 
-        # Configure timing
+        # Configure timing. self.decimation is derived by the base Simulator
+        # from control_hz; sim_dt is the per-physics-substep timestep.
         self.sim_time = 0.0
         self.sim_dt = 1.0 / self.config.sim.fps
-        self.decimation = self.config.sim.decimation
         self.frame_dt = self.sim_dt * self.decimation
 
-        self._contact_sensors = {}
-        self._contact_forces = {}  # Store contact forces per body
+        self._contact_shape_row = None
+        self._contact_shape_column = None
         self.contacts = None  # Initialized after solver/sensors are set up
         self._camera_initialized = False
 
     def _create_simulation(self) -> None:
         """Create the Newton simulation environment."""
+        # ModelBuilder.finalize() and other Newton allocations use Warp's current
+        # device when no explicit device is provided. Each distributed process has
+        # its own rank-local Torch device, so keep Warp on that same device before
+        # creating any simulation state.
+        wp.set_device(str(self.device))
+
+        # Fork: the marker configs must be stored for the ViewerGL point
+        # instancers (the fork defined _setup_markers but never called it).
+        self._setup_markers(self._visualization_markers)
         self._create_envs()
         self._zero_passive_forces()
         self._setup_robot()
         self._setup_sim()
-        if self.robot_config.contact_bodies is not None:
-            self._setup_contact_sensors()
+        if self.contacts_enabled:
+            # Requests the per-contact force attribute, so it must run before
+            # model.contacts() allocates the Contacts buffers.
+            self._setup_contact_matrix_maps()
         self._create_contacts()
         self._set_robot_friction_to_terrain()
         self._apply_domain_randomization_if_needed()
@@ -142,7 +167,21 @@ class NewtonSimulator(Simulator):
         self.graph = None
         self.use_cuda_graph = False
 
-        if self.config.sim.use_cuda_graph and wp.get_device().is_cuda and wp.is_mempool_enabled(wp.get_device()):
+        warp_device = wp.get_device()
+        if not getattr(self.config.sim, "use_cuda_graph", True):
+            no_cuda_graph_reason = "disabled by sim.use_cuda_graph"
+        elif not warp_device.is_cuda:
+            no_cuda_graph_reason = "Warp device is not CUDA"
+        elif not wp.is_mempool_enabled(warp_device):
+            no_cuda_graph_reason = "Warp memory pool is disabled"
+        elif self._max_action_latency_ms > 0.0:
+            no_cuda_graph_reason = (
+                "action latency randomization requires per-substep control updates"
+            )
+        else:
+            no_cuda_graph_reason = None
+
+        if no_cuda_graph_reason is None:
             print(f"[INFO] Using CUDA graph ({self.control_type.name})")
             self.use_cuda_graph = True
             zeros = torch.zeros(
@@ -166,7 +205,10 @@ class NewtonSimulator(Simulator):
                 self._simulate()
             self.graph = capture.graph
         else:
-            print(f"[INFO] {self.control_type.name} mode (no CUDA graph)")
+            print(
+                f"[INFO] {self.control_type.name} mode "
+                f"(no CUDA graph: {no_cuda_graph_reason})"
+            )
 
     def _create_envs(self) -> None:
         """Creates environments and loads robot assets.
@@ -174,10 +216,13 @@ class NewtonSimulator(Simulator):
         Follows the Newton G1 example pattern: configure joint properties
         on the builder BEFORE finalize, then use replicate() for multi-env.
         """
-        asset_root = self.robot_config.asset.asset_root
         urdf_file = getattr(self.robot_config.asset, "urdf_asset_file_name", None)
-        asset_file = urdf_file or self.robot_config.asset.asset_file_name
-        asset_path = os.path.join(asset_root, asset_file)
+        if urdf_file:
+            asset_path = str(
+                resolve_asset_root(self.robot_config.asset.asset_root) / urdf_file
+            )
+        else:
+            asset_path = self._get_robot_asset_path()
 
         print(f"Loading robot from: {asset_path}")
 
@@ -204,7 +249,14 @@ class NewtonSimulator(Simulator):
                 enable_self_collisions=self.robot_config.asset.self_collisions,
             )
             # Colour the shapes from the MJCF's materials (see the method).
-            self._apply_mjcf_visual_colors(asset_path)
+            # The source MJCF (not the inertia-prepared temp copy) carries the
+            # texture paths; geoms are identical between the two.
+            self._apply_mjcf_visual_colors(
+                str(
+                    resolve_asset_root(self.robot_config.asset.asset_root)
+                    / self.robot_config.asset.asset_file_name
+                )
+            )
 
         # 3. Set per-DOF joint properties ON THE BUILDER (before finalize)
         self._configure_builder_joint_properties()
@@ -223,6 +275,7 @@ class NewtonSimulator(Simulator):
             "convex_hull", keep_visual_shapes=not self.headless
         )
 
+
         # 5. Add projectile free bodies to the builder (before replicate)
         self._resolve_proj_config()
         proj_sizes = self._proj_config.get_sizes()
@@ -232,7 +285,11 @@ class NewtonSimulator(Simulator):
         for i in range(self._proj_config.num_projectiles):
             s = proj_sizes[i]
             xform = wp.transform(
-                (0.0, 0.0, self._proj_config.hide_z),
+                (
+                    float(i),
+                    float(i),
+                    self._proj_config.hidden_z_for_index(i),
+                ),
                 (0.0, 0.0, 0.0, 1.0),
             )
             body = self.robot.add_body(xform=xform)
@@ -357,54 +414,21 @@ class NewtonSimulator(Simulator):
         """Set joint stiffness, damping, armature, and actuator mode on the builder.
 
         This must be called BEFORE finalize() so MuJoCo creates actuators
-        correctly. Builder DOFs 0-5 are the floating base (skip); DOFs 6+
-        are the actuated joint DOFs.
+        correctly. Address named DOFs through the builder's joint_qd_start
+        table, independently of common order and floating/fixed root layout.
         """
-        # Build mapping from our DOF names to builder DOF indices.
-        # The builder's joint_label list contains compound names like
-        # "L_Hip_x_L_Hip_y_L_Hip_z" for multi-DOF joints.
-        common_dof_names = list(self._dof_names)  # copy
-        is_floating = not self.robot_config.asset.fix_base_link
-        dof_offset = 6 if is_floating else 0  # skip free-joint DOFs
-
-        # Walk through our DOF names, matching them to builder joint keys
-        builder_dof_idx = dof_offset
-        while len(common_dof_names) > 0:
-            common_dof_name = common_dof_names[0]
-
-            # Check if it's a direct match
-            if common_dof_name in self.robot.joint_label:
-                # Single-DOF joint
-                info = self.robot_config.control.control_info[common_dof_name]
-                self._set_builder_dof_properties(builder_dof_idx, info)
-                builder_dof_idx += 1
-                common_dof_names.pop(0)
-            else:
-                # Multi-DOF joint: find the compound key containing this name
-                multi_dof_key = None
-                for key in self.robot.joint_label:
-                    if common_dof_name in key:
-                        multi_dof_key = key
-                        break
-                assert multi_dof_key is not None, (
-                    f"No joint label match found for {common_dof_name} "
-                    f"in {self.robot.joint_label}"
-                )
-
-                # Consume all DOF names that belong to this compound joint
-                while (
-                    len(common_dof_names) > 0 and common_dof_names[0] in multi_dof_key
-                ):
-                    info = self.robot_config.control.control_info[common_dof_names[0]]
-                    self._set_builder_dof_properties(builder_dof_idx, info)
-                    builder_dof_idx += 1
-                    common_dof_names.pop(0)
+        self._newton_dof_names, indices = builder_joint_mapping(
+            self.robot, self._dof_names
+        )
+        for name in self._dof_names:
+            info = self.robot_config.control.control_info[name]
+            self._set_builder_dof_properties(indices[name], info)
 
     def _set_builder_dof_properties(self, dof_idx: int, info) -> None:
         """Set a single builder DOF's properties from a ControlInfo entry."""
         if self.control_type == ControlType.BUILT_IN_PD:
-            self.robot.joint_target_ke[dof_idx] = info.stiffness
-            self.robot.joint_target_kd[dof_idx] = info.damping
+            self.robot.joint_target_ke[dof_idx] = info.require("stiffness")
+            self.robot.joint_target_kd[dof_idx] = info.require("damping")
             self.robot.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION)
         else:
             # PROPORTIONAL / TORQUE: we apply forces ourselves
@@ -427,38 +451,6 @@ class NewtonSimulator(Simulator):
         Joint properties (ke/kd/armature/act_mode) are already set on the
         builder before finalize — see _configure_builder_joint_properties().
         """
-        common_dof_names = copy.deepcopy(self._dof_names)
-        newton_dof_names = {}
-
-        # Newton 1.0 joint_label stores full paths (e.g. "robot/body/joint_name")
-        # but ArticulationView uses short names for matching. Extract short names.
-        short_labels = [label.split("/")[-1] for label in self.robot.joint_label]
-
-        while len(common_dof_names) > 0:
-            common_dof_name = common_dof_names[0]
-            if common_dof_name in short_labels:
-                newton_dof_names[common_dof_name] = common_dof_name
-                common_dof_names.pop(0)
-            else:
-                multi_dof_name = None
-                for short_label in short_labels:
-                    if common_dof_name in short_label:
-                        multi_dof_name = short_label
-                        break
-                assert (
-                    multi_dof_name is not None
-                ), f"No joint label match found for {common_dof_name} in {short_labels}"
-
-                newton_dof_names[multi_dof_name] = []
-                while (
-                    len(common_dof_names) > 0
-                    and common_dof_names[0] in multi_dof_name
-                ):
-                    newton_dof_names[multi_dof_name].append(common_dof_names[0])
-                    common_dof_names.pop(0)
-
-        self._newton_dof_names = newton_dof_names
-
         self.robot_view = ArticulationView(
             self.model,
             pattern="robot",
@@ -528,16 +520,10 @@ class NewtonSimulator(Simulator):
             if not isinstance(common_dof_names, list):
                 common_dof_names = [common_dof_names]
             for common_dof_name in common_dof_names:
-                kp_list.append(
-                    self.robot_config.control.control_info[common_dof_name].stiffness
-                )
-                kd_list.append(
-                    self.robot_config.control.control_info[common_dof_name].damping
-                )
-                limit = self.robot_config.control.control_info[
-                    common_dof_name
-                ].effort_limit
-                torque_limits_list.append(limit if limit is not None else 1000.0)
+                info = self.robot_config.control.control_info[common_dof_name]
+                kp_list.append(info.require("stiffness"))
+                kd_list.append(info.require("damping"))
+                torque_limits_list.append(info.require("effort_limit"))
 
         self._pd_kp_wp = wp.from_torch(
             torch.tensor(kp_list, device=self.device, dtype=torch.float32)
@@ -648,18 +634,16 @@ class NewtonSimulator(Simulator):
             current_friction = wp.to_torch(mu_wp)
             current_restitution = wp.to_torch(rest_wp)
 
-            # Get body indices that should be randomized
-            body_indices = self._domain_randomization["friction"]["body_indices"]
-            static_friction = self._domain_randomization["friction"]["static_friction"]
-            restitution = self._domain_randomization["friction"]["restitution"]
-            # The processed DR tensors may live on cpu while the warp-backed
-            # material views (and bucket_ids below) are on self.device.
-            if static_friction is not None:
-                static_friction = static_friction.to(self.device)
-            if restitution is not None:
-                restitution = restitution.to(self.device)
-
-            num_buckets = static_friction.shape[0] if static_friction is not None else 0
+            # Get body indices that should be randomized. The bucket tables are
+            # sampled on CPU by the base simulator; move them to the simulation
+            # device so they can be indexed with on-device bucket ids below.
+            friction_dr = move_friction_tables_to_device(
+                self._domain_randomization["friction"], current_friction.device
+            )
+            body_indices = friction_dr["body_indices"]
+            friction_table = get_friction_table(friction_dr)
+            restitution = friction_dr.get("restitution")
+            num_buckets = get_friction_bucket_count(friction_dr)
 
             if num_buckets > 0:
                 # Build body name → local shape indices mapping via ArticulationView
@@ -682,8 +666,8 @@ class NewtonSimulator(Simulator):
                     )
 
                     # Vectorized assignment across all envs at once
-                    if static_friction is not None:
-                        friction_values = static_friction[bucket_ids, idx]
+                    if friction_table is not None:
+                        friction_values = friction_table[bucket_ids, idx]
                         current_friction[:, 0, local_shape_indices] = (
                             friction_values.unsqueeze(1)
                         )
@@ -739,24 +723,61 @@ class NewtonSimulator(Simulator):
                 f"[INFO] Applied center of mass domain randomization to {len(body_indices)} body types"
             )
 
+        if "body_mass" in self._domain_randomization:
+            body_mass = self._domain_randomization["body_mass"]
+            mass_wp = self.robot_view.get_attribute("body_mass", self.model)
+            current_mass = wp.to_torch(mass_wp)
+            inertia_wp = self.robot_view.get_attribute("body_inertia", self.model)
+            current_inertia = wp.to_torch(inertia_wp)
+            link_name_to_idx = {
+                name: i for i, name in enumerate(self.robot_view.link_names)
+            }
+            num_buckets = body_mass["mass"].shape[0]
+            for idx, local_body_idx in enumerate(body_mass["body_indices"]):
+                body_name = self._body_names[local_body_idx]
+                link_idx = link_name_to_idx.get(body_name)
+                if link_idx is None:
+                    raise ValueError(
+                        f"Body mass randomization body '{body_name}' is not present in Newton."
+                    )
+                bucket_ids = torch.randint(
+                    0, num_buckets, (self.num_envs,), device=self.device
+                )
+                values = body_mass["mass"][bucket_ids, idx].to(current_mass.device)
+                if current_mass.ndim == 3:
+                    old_values = current_mass[:, 0, link_idx].clone()
+                    current_mass[:, 0, link_idx] = values
+                    current_inertia[:, 0, link_idx] = scale_inertia_for_mass_change(
+                        current_inertia[:, 0, link_idx], values / old_values
+                    )
+                else:
+                    old_values = current_mass[:, link_idx].clone()
+                    current_mass[:, link_idx] = values
+                    current_inertia[:, link_idx] = scale_inertia_for_mass_change(
+                        current_inertia[:, link_idx], values / old_values
+                    )
+
+            self.robot_view.set_attribute("body_mass", self.model, mass_wp)
+            self.robot_view.set_attribute("body_inertia", self.model, inertia_wp)
+            notify_flags |= SolverNotifyFlags.BODY_INERTIAL_PROPERTIES
+            print(
+                f"[INFO] Applied body mass domain randomization to {len(body_mass['body_indices'])} body types"
+            )
+
         # Notify solver of changes so MuJoCo updates its internal model
         if notify_flags != 0:
             self.solver.notify_model_changed(notify_flags)
 
     def _set_robot_friction_to_terrain(self) -> None:
-        """Set robot shape friction/restitution to terrain values as baseline.
+        """Set robot shape friction to its configured baseline.
 
-        This ensures a consistent friction floor before domain randomization.
-        DR will override with randomized values for specific bodies if configured.
+        Domain randomization overrides the configured friction for selected bodies
+        when enabled. Terrain restitution remains the baseline for compatibility
+        with the existing Newton material setup.
 
         Uses ArticulationView get/set_attribute API (not direct model.assign)
         to ensure Newton's internal solver state stays consistent.
         """
-        if self.terrain is None:
-            return
-
-        terrain_friction = self.terrain.sim_config.static_friction
-        terrain_restitution = self.terrain.sim_config.restitution
 
         # Get robot shape materials via ArticulationView (scoped to robot only)
         mu_wp = self.robot_view.get_attribute("shape_material_mu", self.model)
@@ -766,13 +787,17 @@ class NewtonSimulator(Simulator):
 
         # Modify values via torch (writes through to underlying warp memory)
         mu_torch = wp.to_torch(mu_wp)
-        rest_torch = wp.to_torch(rest_wp)
-        mu_torch[:] = terrain_friction
-        rest_torch[:] = terrain_restitution
+        mu_torch[:] = self.config.default_robot_friction
+        if self.terrain is not None and self.terrain.sim_config is not None:
+            rest_torch = wp.to_torch(rest_wp)
+            rest_torch[:] = self.terrain.sim_config.restitution
 
         # Write back through ArticulationView
         self.robot_view.set_attribute("shape_material_mu", self.model, mu_wp)
-        self.robot_view.set_attribute("shape_material_restitution", self.model, rest_wp)
+        if self.terrain is not None and self.terrain.sim_config is not None:
+            self.robot_view.set_attribute(
+                "shape_material_restitution", self.model, rest_wp
+            )
         self.solver.notify_model_changed(SolverNotifyFlags.SHAPE_PROPERTIES)
 
     def _get_sim_body_ordering(self) -> SimBodyOrdering:
@@ -864,70 +889,21 @@ class NewtonSimulator(Simulator):
                     color,
                 )
 
-    @staticmethod
-    def _get_contact_sensor_body_patterns(body_name: str) -> List[str]:
-        return get_contact_sensor_body_patterns(body_name)
-
-    @staticmethod
-    def _count_sensor_sensing_objects(sensor: SensorContact) -> int:
-        """Count matched sensing objects across all Newton worlds."""
-        # sensing_indices is the current API (sensing_objs was removed in Newton 1.3.0)
-        if hasattr(sensor, "sensing_indices"):
-            return len(sensor.sensing_indices)
-        return sum(len(world_objs) for world_objs in getattr(sensor, "sensing_objs", []))
-
-    @staticmethod
-    def _validate_contact_sensor_match(
-        body_name: str, sensor_body_patterns: List[str], matched_body_count: int
-    ) -> None:
-        validate_contact_sensor_match(
-            body_name, sensor_body_patterns, matched_body_count
-        )
-
-    def _setup_contact_sensors(self) -> None:
-        """Setup contact sensors for each contact body."""
-        if (
-            self.robot_config.contact_bodies is None
-            or len(self.robot_config.contact_bodies) == 0
-        ):
-            return
-
-        print(
-            f"[INFO] Setting up contact sensors for bodies: {self.robot_config.contact_bodies}"
-        )
-
-        # Create a contact sensor for each specified contact body
-        for body_name in self.robot_config.contact_bodies:
-            sensor_body_patterns = self._get_contact_sensor_body_patterns(body_name)
-            # Create sensor that detects contacts between this body and anything
-            # The sensor will aggregate contacts across all environments
-            sensor = SensorContact(
-                self.model, sensing_obj_bodies=sensor_body_patterns, verbose=False
-            )
-
-            matched_body_count = self._count_sensor_sensing_objects(sensor)
-            self._validate_contact_sensor_match(
-                body_name, sensor_body_patterns, matched_body_count
-            )
-
-            self._contact_sensors[body_name] = sensor
-
-            self._contact_forces[body_name] = torch.zeros(
-                self.num_envs, 3, device=self.device, dtype=torch.float32
-            )
-
-        print(
-            f"[INFO] Contact sensors setup complete for {len(self._contact_sensors)} bodies"
-        )
-
     def _create_contacts(self) -> None:
         """Create Contacts object via Model.contacts() (Newton 1.0+ API)."""
         self.contacts = self.model.contacts()
 
     def _simulate(self) -> None:
         """Run physics simulation for one frame (decimation substeps)."""
-        for k in range(self.decimation):
+        for _ in range(self.decimation):
             self.state_0.clear_forces()
+            if self._max_action_latency_ms > 0.0:
+                if self.control_type == ControlType.BUILT_IN_PD:
+                    self._apply_control()
+                else:
+                    actions = self._get_actions_for_physics_step()
+                    self._apply_newton_control(actions)
+                    self._advance_action_latency()
             if self.control_type == ControlType.PROPORTIONAL:
                 self._apply_pd_kernel(self.state_0)
             elif self.control_type == ControlType.TORQUE:
@@ -940,56 +916,108 @@ class NewtonSimulator(Simulator):
             self.state_0, self.state_1 = self.state_1, self.state_0
 
         if self.decimation % 2 != 0:
-            self.state_0.assign(self.state_1)
+            # Keep the latest state in the buffer that captured graphs replay.
+            self.state_1.assign(self.state_0)
+            self.state_0, self.state_1 = self.state_1, self.state_0
+
+    def _setup_contact_matrix_maps(self) -> None:
+        """Per-shape row/column maps for the partner-resolved matrix.
+
+        The matrix is reduced from Newton's per-contact records (shape pair,
+        unit normal and the requested per-contact force, in newtons, world
+        axes). Rows are the layout's selected robot bodies, environment-major;
+        columns are the selected partners only (robot links and projectiles
+        named in the layout, the ground plane when terrain is selected).
+        Shapes outside both selections map to -1 and are dropped at reduction
+        time, so nothing is allocated for unselected pairs.
+        """
+        layout = self.contact_layout
+        if any(name.startswith("object/") for name in layout.partner_index):
+            raise NotImplementedError(
+                "Newton contact matrix does not support scene-object partners"
+            )
+        body_world = self.model.body_world.numpy().tolist()
+        num_worlds = self.model.world_count
+        if num_worlds != self.num_envs:
+            raise ValueError(
+                f"Newton model has {num_worlds} worlds for {self.num_envs} environments"
+            )
+        # Full robot membership comes from the robot config, not the layout:
+        # the layout may select a subset of rows and partners.
+        all_names = list(self._body_names)
+        robot_bodies = resolve_world_body_indices(
+            self.model.body_label, body_world, num_worlds, all_names
+        )
+        projectiles = resolve_world_projectile_indices(
+            body_world, num_worlds, robot_bodies, self._proj_config.num_projectiles
+        )
+        num_rows = len(layout.body_index)
+        row_of_body, column_of_body = {}, {}
+        for world in range(num_worlds):
+            by_name = dict(zip(all_names, robot_bodies[world]))
+            for name, row in layout.body_index.items():
+                row_of_body[by_name[name]] = world * num_rows + row
+            for name, index in by_name.items():
+                column = layout.partner_index.get(f"robot/{name}")
+                if column is not None:
+                    column_of_body[index] = column
+            for slot, index in enumerate(projectiles[world]):
+                column = layout.partner_index.get(f"projectile/{slot}")
+                if column is not None:
+                    column_of_body[index] = column
+        shape_row, shape_column = shape_axes(
+            self.model.shape_body.numpy().tolist(),
+            self.model.shape_world.numpy().tolist(),
+            self.model.shape_flags.numpy().tolist(),
+            int(newton.ShapeFlags.COLLIDE_SHAPES),
+            row_of_body,
+            column_of_body,
+            layout.partner_index.get("terrain"),
+        )
+        if not (shape_column >= 0).any():
+            raise ValueError(
+                "Newton contact matrix needs at least one selected partner with "
+                "collision shapes"
+            )
+        self._contact_shape_row = shape_row.to(self.device)
+        self._contact_shape_column = shape_column.to(self.device)
+        # Contacts allocates the per-contact force only when requested before
+        # model.contacts(); the solver fills it in update_contacts().
+        self.model.request_contact_attributes("force")
+
+    def _get_simulator_contact_forces(self) -> torch.Tensor:
+        if self._contact_shape_row is None:
+            raise NotImplementedError(
+                "NewtonSimulator contact matrix requires robot contact bodies"
+            )
+        layout = self.contact_layout
+        contacts = self.contacts
+        return contact_force_matrix(
+            wp.to_torch(contacts.rigid_contact_count),
+            wp.to_torch(contacts.rigid_contact_shape0),
+            wp.to_torch(contacts.rigid_contact_shape1),
+            wp.to_torch(contacts.force),
+            wp.to_torch(contacts.rigid_contact_normal),
+            self._contact_shape_row,
+            self._contact_shape_column,
+            self.num_envs,
+            len(layout.body_index),
+            len(layout.partner_index),
+        )
 
     def _update_contact_sensors(self) -> None:
-        """Update contact sensors after physics step. Must be called outside CUDA graph."""
-        if len(self._contact_sensors) > 0:
+        """Refresh per-contact forces after a physics step, outside the CUDA graph."""
+        if self._contact_shape_row is not None:
             self.solver.update_contacts(self.contacts, self.state_0)
-            for body_name, sensor in self._contact_sensors.items():
-                sensor.update(self.state_0, self.contacts)
-                if hasattr(sensor, "net_force") and sensor.net_force is not None:
-                    net_force = wp.to_torch(sensor.net_force).clone()
-                    # net_force shape: (n_sensing_objs, max_readings, 3)
-                    # Sum over readings dimension and reshape to (num_envs, 3)
-                    if net_force.numel() == 0:
-                        net_force = torch.zeros(
-                            self.num_envs, 3, device=self.device
-                        )
-                    else:
-                        net_force = net_force.sum(dim=-2).view(self.num_envs, 3)
-                    self._contact_forces[body_name] = net_force
 
     def _physics_step(self) -> None:
         """Performs a physics simulation step."""
         # Update control targets before simulation
-        if self.control_type == ControlType.BUILT_IN_PD:
-            self._apply_control()
-        elif self.control_type == ControlType.PROPORTIONAL:
-            pd_tar = self._action_to_pd_targets(self._common_actions)
-            if (
-                self._domain_randomization is not None
-                and "action_noise" in self._domain_randomization
-            ):
-                pd_tar[
-                    ..., self._domain_randomization["action_noise"]["dof_indices"]
-                ] += self._domain_randomization["action_noise"]["action_noise"]
-            sim_targets = pd_tar[:, self.data_conversion.dof_convert_to_sim]
-            self._update_pd_targets(sim_targets)
-        elif self.control_type == ControlType.TORQUE:
-            torques = self._action_to_torque_targets(self._common_actions)
-            if (
-                self._domain_randomization is not None
-                and "action_noise" in self._domain_randomization
-            ):
-                torques[
-                    ..., self._domain_randomization["action_noise"]["dof_indices"]
-                ] += self._domain_randomization["action_noise"]["action_noise"]
-            torques = torch.clip(
-                torques, -self._torque_limits_common, self._torque_limits_common
-            )
-            sim_torques = torques[:, self.data_conversion.dof_convert_to_sim]
-            self._update_torques(sim_torques)
+        if self._max_action_latency_ms == 0.0:
+            if self.control_type == ControlType.BUILT_IN_PD:
+                self._apply_control()
+            else:
+                self._apply_newton_control(self._common_actions)
 
         # Run simulation
         if self.use_cuda_graph:
@@ -999,6 +1027,41 @@ class NewtonSimulator(Simulator):
 
         self._update_contact_sensors()
         self.sim_time += self.frame_dt
+
+    def _apply_newton_control(self, actions: torch.Tensor) -> None:
+        """Update Newton's explicit control buffers for one action.
+
+        Mirrors the base ``_apply_control``: actions arrive already processed
+        (PD targets for PROPORTIONAL, torques for TORQUE), so they are used
+        as-is. The PD law itself runs in a Warp kernel inside ``_simulate``.
+        """
+        if self.control_type == ControlType.PROPORTIONAL:
+            pd_tar = actions
+            if (
+                self._domain_randomization is not None
+                and "action_noise" in self._domain_randomization
+            ):
+                pd_tar = pd_tar.clone()
+                pd_tar[
+                    ..., self._domain_randomization["action_noise"]["dof_indices"]
+                ] += self._domain_randomization["action_noise"]["action_noise"]
+            sim_targets = pd_tar[:, self.data_conversion.dof_convert_to_sim]
+            self._update_pd_targets(sim_targets)
+        elif self.control_type == ControlType.TORQUE:
+            torques = actions
+            if (
+                self._domain_randomization is not None
+                and "action_noise" in self._domain_randomization
+            ):
+                torques = torques.clone()
+                torques[
+                    ..., self._domain_randomization["action_noise"]["dof_indices"]
+                ] += self._domain_randomization["action_noise"]["action_noise"]
+            torques = torch.clip(
+                torques, -self._torque_limits_common, self._torque_limits_common
+            )
+            sim_torques = torques[:, self.data_conversion.dof_convert_to_sim]
+            self._update_torques(sim_torques)
 
     def _set_simulator_env_state(
         self,
@@ -1028,8 +1091,15 @@ class NewtonSimulator(Simulator):
         robot_state.dof_vel[env_ids] = new_states.dof_vel
 
         root_state = torch.cat([robot_state.root_pos, robot_state.root_rot], dim=1)
+        root_reference = self._root_velocity_reference_offset_w(robot_state.root_rot)
+        root_native_vel = convert_linear_velocity_reference(
+            robot_state.root_vel,
+            robot_state.root_ang_vel,
+            torch.zeros_like(root_reference),
+            root_reference,
+        )
         root_vel_state = torch.cat(
-            [robot_state.root_vel, robot_state.root_ang_vel], dim=1
+            [root_native_vel, robot_state.root_ang_vel], dim=1
         )
 
         root_state_3d = root_state.unsqueeze(1)
@@ -1066,61 +1136,44 @@ class NewtonSimulator(Simulator):
             self.model, self.state_1.joint_q, self.state_1.joint_qd, self.state_1
         )
 
+        # SolverMuJoCo uses MuJoCo-Warp's previous acceleration as its initial
+        # guess. A teleported world must not inherit the preceding episode's
+        # guess. Mutate only the reset worlds, preserving CUDA-graph storage.
+        wp.to_torch(self.solver.mjw_data.qacc_warmstart)[env_ids] = 0.0
+
+    def save_backend_state(self) -> Dict[str, torch.Tensor]:
+        return {
+            "qacc_warmstart": wp.to_torch(self.solver.mjw_data.qacc_warmstart).clone()
+        }
+
+    def restore_backend_state(self, state: Dict[str, torch.Tensor]) -> None:
+        warmstart = wp.to_torch(self.solver.mjw_data.qacc_warmstart)
+        saved = state["qacc_warmstart"]
+        if saved.shape != warmstart.shape:
+            raise ValueError(
+                "Newton warm-start snapshot shape does not match the simulator"
+            )
+        # Do not replace the Warp array: a captured graph still references it.
+        warmstart.copy_(saved)
+
+    def _root_velocity_reference_offset_w(self, root_rot: torch.Tensor) -> torch.Tensor:
+        """Declare Newton 1.0.0's free-root COM reference; children use link origins.
+
+        With warp-lang 1.12.0, mujoco 3.5.0 and mujoco-warp 3.5.0.2, the
+        two-body pose-derivative probe reduced root error from 0.234447 to
+        0.000464 m/s; converting the child would introduce 0.270461 m/s error.
+        Thus only the free root is shifted. Native child FK has a separate
+        parent-reference inconsistency in deeper trees; this adapter does not
+        repair that engine issue. Read live offsets after COM randomization.
+        """
+        if self.robot_config.asset.fix_base_link:
+            return torch.zeros_like(root_rot[:, :3])
+        root_com = wp.to_torch(
+            self.robot_view.get_attribute("body_com", self.model)
+        ).squeeze(1)[:, 0]
+        return quat_rotate(root_rot, root_com, w_last=True)
+
     # ===== Group 4: State Getters =====
-    def _get_simulator_bodies_contact_buf(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> RobotState:
-        """Returns contact forces for robot bodies."""
-        # Initialize with zeros for all bodies
-        rigid_body_contact_forces = torch.zeros(
-            self.num_envs, len(self._body_names), 3, device=self.device
-        )
-
-        # Populate contact forces from sensors
-        if len(self._contact_sensors) > 0:
-            for body_name, contact_force in self._contact_forces.items():
-                # Find the index of this body in the body_names list
-                if body_name in self._body_names:
-                    body_idx = self._body_names.index(body_name)
-                    rigid_body_contact_forces[:, body_idx, :] = contact_force
-
-        if env_ids is not None:
-            rigid_body_contact_forces = rigid_body_contact_forces[env_ids]
-
-        return RobotState(
-            rigid_body_contact_forces=rigid_body_contact_forces,
-            state_conversion=StateConversion.SIMULATOR,
-        )
-
-    def _get_simulator_bodies_contact_binary(
-        self, env_ids: Optional[torch.Tensor] = None, force_threshold: float = 1.0
-    ) -> torch.Tensor:
-        """
-        Returns binary contact labels for robot bodies.
-
-        A body is considered in contact if its contact force magnitude exceeds the threshold.
-
-        Args:
-            env_ids: Optional tensor of environment IDs to query
-            force_threshold: Minimum contact force magnitude to consider as contact (default: 1.0 N)
-
-        Returns:
-            Binary tensor of shape [num_envs, num_bodies] where 1 indicates contact
-        """
-        # Get contact forces
-        contact_state = self._get_simulator_bodies_contact_buf(env_ids=env_ids)
-        contact_forces = (
-            contact_state.rigid_body_contact_forces
-        )  # [num_envs, num_bodies, 3]
-
-        # Compute force magnitudes
-        force_magnitudes = torch.norm(contact_forces, dim=-1)  # [num_envs, num_bodies]
-
-        # Apply threshold to get binary labels
-        contact_binary = (force_magnitudes > force_threshold).float()
-
-        return contact_binary
-
     def _get_simulator_bodies_state(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> RobotState:
@@ -1138,8 +1191,17 @@ class NewtonSimulator(Simulator):
             .squeeze(1)
             .view(self.num_envs, self.robot_config.kinematic_info.num_bodies, -1)
         )
-        body_vel = body_vel_transforms[:, :, :3]
+        # Newton 1.0 reports a COM velocity only for the free root. Children
+        # already report link-origin velocities and must remain unchanged.
+        body_vel = body_vel_transforms[:, :, :3].clone()
         body_ang_vel = body_vel_transforms[:, :, 3:]
+        root_reference = self._root_velocity_reference_offset_w(body_rot[:, 0])
+        body_vel[:, 0] = convert_linear_velocity_reference(
+            body_vel[:, 0],
+            body_ang_vel[:, 0],
+            root_reference,
+            torch.zeros_like(root_reference),
+        )
 
         if env_ids is not None:
             body_pos = body_pos[env_ids]
@@ -1166,14 +1228,22 @@ class NewtonSimulator(Simulator):
             self.robot_view.get_root_velocities(self.state_0)
         ).squeeze(1)
 
+        root_reference = self._root_velocity_reference_offset_w(root_transforms[:, 3:])
+        root_linear_velocity = convert_linear_velocity_reference(
+            root_velocities[:, :3],
+            root_velocities[:, 3:],
+            root_reference,
+            torch.zeros_like(root_reference),
+        )
         if env_ids is not None:
             root_transforms = root_transforms[env_ids]
             root_velocities = root_velocities[env_ids]
+            root_linear_velocity = root_linear_velocity[env_ids]
 
         return RootOnlyState(
             root_pos=root_transforms[:, :3],
             root_rot=root_transforms[:, 3:],
-            root_vel=root_velocities[:, :3],
+            root_vel=root_linear_velocity,
             root_ang_vel=root_velocities[:, 3:],
             state_conversion=StateConversion.SIMULATOR,
         )
@@ -1182,12 +1252,6 @@ class NewtonSimulator(Simulator):
         self, env_ids: Optional[torch.Tensor] = None
     ) -> ObjectState:
         """Returns empty object state (objects not supported in Newton)."""
-        return ObjectState(state_conversion=StateConversion.SIMULATOR)
-
-    def _get_simulator_object_contact_buf(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> ObjectState:
-        """Returns contact forces for simulation objects."""
         return ObjectState(state_conversion=StateConversion.SIMULATOR)
 
     def _get_simulator_dof_forces(self, env_ids=None):
@@ -1313,7 +1377,16 @@ class NewtonSimulator(Simulator):
         current_vel_3d = wp.to_torch(self.robot_view.get_root_velocities(self.state_0))
         current_vel = current_vel_3d.squeeze(1)
         new_vel = current_vel.clone()
-        new_vel[env_ids, :3] += linear_velocity
+        root_rot = wp.to_torch(
+            self.robot_view.get_root_transforms(self.state_0)
+        ).squeeze(1)[:, 3:]
+        root_reference = self._root_velocity_reference_offset_w(root_rot)[env_ids]
+        new_vel[env_ids, :3] += convert_linear_velocity_reference(
+            linear_velocity,
+            angular_velocity,
+            torch.zeros_like(root_reference),
+            root_reference,
+        )
         new_vel[env_ids, 3:6] += angular_velocity
 
         env_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
@@ -1360,6 +1433,15 @@ class NewtonSimulator(Simulator):
 
         Newton uses xyzw quaternions natively — no conversion needed.
         """
+        # Keep hidden projectiles in distinct world-space slots. A throw has
+        # z > hide_z and therefore keeps its requested position.
+        positions = positions.clone()
+        hidden_mask = positions[:, 2] <= self._proj_config.hide_z
+        if hidden_mask.any():
+            hidden_env_offsets = env_ids[hidden_mask].to(positions.dtype)
+            positions[hidden_mask, 0] = hidden_env_offsets
+            positions[hidden_mask, 1] = hidden_env_offsets
+
         joint_q = wp.to_torch(self.state_0.joint_q)
         joint_qd = wp.to_torch(self.state_0.joint_qd)
 
@@ -1521,7 +1603,9 @@ class NewtonSimulator(Simulator):
 
         super().render()
 
-    def _register_custom_user_interface_keys(self, handlers: Dict[str, callable]) -> None:
+    def _register_custom_user_interface_keys(
+        self, handlers: Dict[str, callable]
+    ) -> None:
         for key_name, handler in handlers.items():
             self.user_interface.register_key(
                 key_name,

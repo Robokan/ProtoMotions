@@ -39,8 +39,13 @@ from tensordict import TensorDict
 from protomotions.utils.hydra_replacement import get_class
 
 from protomotions.agents.utils.metering import TimeReport, TensorAverageMeterDict
-from protomotions.agents.utils.data import DictDataset, ExperienceBuffer
+from protomotions.agents.utils.data import (
+    DictDataset,
+    ExperienceBuffer,
+    swap_and_flatten01,
+)
 from protomotions.envs.base_env.env import BaseEnv
+from protomotions.agents.utils.checkpoint import prepare_model_state_dict
 from protomotions.agents.utils.normalization import (
     RewardRunningMeanStd,
     RunningMeanStd,
@@ -50,9 +55,15 @@ from rich.progress import track
 from protomotions.agents.evaluators.base_evaluator import BaseEvaluator
 from protomotions.agents.base_agent.config import BaseAgentConfig
 from protomotions.agents.utils.training import (
+    aggregate_evaluation_results,
     aggregate_scalar_metrics,
     handle_model_grad_clipping,
 )
+from protomotions.agents.base_agent.motion_shards import (
+    advance_motion_shard_after_evaluation,
+)
+from protomotions.agents.utils.distributed import raise_if_any_rank_failed
+from protomotions.components.motion_lib import MotionFileSwitchMode
 
 log = logging.getLogger(__name__)
 
@@ -103,8 +114,9 @@ class BaseAgent:
         self.fabric = fabric
         self.device: torch.device = self.fabric.device
         self.env = env
-        self.motion_lib = self.env.motion_lib
-        self.motion_manager = self.env.motion_manager
+        self.motion_lib = self.env.reference_motion.motion_lib
+        self.motion_manager = self.env.reference_motion.motion_manager
+        self.motion_shard_cycle = self.motion_lib.motion_file_shard_cycle
         self.config = config
 
         self.num_envs: int = self.env.num_envs
@@ -119,9 +131,7 @@ class BaseAgent:
         all_ne = self.fabric.all_gather(local_ne)  # [world_size] or [world_size, 1]
         self._total_envs: int = int(all_ne.sum().item())
 
-        self.max_epochs: int = (
-            self.config.training_max_steps // self._total_envs // self.num_steps
-        )
+        self.max_epochs = self.config.resolve_max_epochs(self._total_envs)
 
         # Validate max_num_batches matches across all ranks (prevents DDP deadlock).
         local_mnb = torch.tensor(
@@ -198,7 +208,8 @@ class BaseAgent:
         """
         return False
 
-    def setup(self):
+    def setup(self, *, training: bool = True):
+        self.training_setup = training
         self.fabric.call("on_model_init_start")
         self._before_create_model()
         model = self.create_model()
@@ -213,10 +224,12 @@ class BaseAgent:
         self._attach_fabric_to_running_mean_std()
         self._after_model_reset()
 
-        # Materialize lazy modules (LazyLinear, RunningMeanStd)
-        # by running a dummy forward pass before wrapping with DDP
+        # Materialize lazy modules (LazyLinear, RunningMeanStd) with a
+        # setup-only dummy forward before wrapping with DDP. Keep this in eval
+        # mode so observation normalizers initialize shapes without recording
+        # moments or entering distributed collectives during setup.
         log.info("Materializing lazy modules...")
-        with torch.no_grad():
+        with self._eval_model_for_buffer_registration(), torch.no_grad():
             dummy_obs = self.env.get_obs()
             dummy_obs = self.add_agent_info_to_obs(dummy_obs)
             dummy_obs_td = self.obs_dict_to_tensordict(dummy_obs)
@@ -232,15 +245,20 @@ class BaseAgent:
     def _before_create_model(self) -> None:
         """Hook for subclasses that need setup state before create_model()."""
 
+    def inference_step(self, obs_td):
+        """Evaluate the policy without requiring training-only inputs."""
+        return self.model.forward_deployable(obs_td)
+
     def _after_model_reset(self) -> None:
         """Hook after model creation, device transfer, and reset."""
 
-    def _attach_fabric_to_running_mean_std(self) -> None:
-        def pass_fabric_to_running_mean_std(module):
-            if isinstance(module, RunningMeanStd):
-                module.fabric = self.fabric
+    def _attach_fabric_to_running_mean_std(self, module=None) -> None:
+        def pass_fabric_to_running_mean_std(child):
+            if isinstance(child, RunningMeanStd):
+                child.fabric = self.fabric
 
-        self.model.apply(pass_fabric_to_running_mean_std)
+        target = self.model if module is None else module
+        target.apply(pass_fabric_to_running_mean_std)
 
     def _materialize_lazy_modules(self, dummy_obs_td: TensorDict) -> None:
         """Materialize LazyLinear/RunningMeanStd modules with a dummy forward."""
@@ -248,6 +266,11 @@ class BaseAgent:
 
     def _after_create_optimizers(self) -> None:
         """Hook after optimizers/DDP wrappers are created."""
+
+    def _before_fit(self) -> None:
+        """Hook at the start of ``fit()``: after every weight load, before the
+        buffer-registration forward and the first rollout. What a run does once
+        at training start (PEFT pins its reference policy here)."""
 
     @abstractmethod
     def create_model(self):
@@ -280,6 +303,8 @@ class BaseAgent:
         checkpoint: Path,
         load_env: bool = True,
         load_training_state: bool = True,
+        *,
+        for_inference: bool = False,
     ):
         if checkpoint is not None:
             self.fabric.call("on_load_checkpoint_start")
@@ -290,6 +315,11 @@ class BaseAgent:
             state_dict = torch.load(
                 checkpoint, map_location=self.device, weights_only=False
             )
+            self._validate_checkpoint(
+                state_dict,
+                load_training_state=load_training_state,
+                for_inference=for_inference,
+            )
             self.load_parameters(
                 state_dict,
                 load_training_state=load_training_state,
@@ -298,17 +328,31 @@ class BaseAgent:
             self.just_loaded_checkpoint_should_evaluate = True
 
             if load_env:
-                # Load env state from the same directory as the checkpoint.
-                task_id = self.env.get_task_id()
-                env_checkpoint = self.root_dir / f"env_{task_id}.ckpt"
-                if env_checkpoint.exists():
-                    print(f"Loading env checkpoint: {env_checkpoint}")
-                    env_state_dict = torch.load(
-                        env_checkpoint, map_location=self.device, weights_only=False
-                    )
-                    self.env.load_state_dict(env_state_dict)
+                self._load_environment_checkpoint()
 
             self.fabric.call("on_load_checkpoint_end")
+
+    def _validate_checkpoint(self, state_dict, *, load_training_state, for_inference):
+        """Validate operation-specific requirements before copying any weights."""
+
+    def _env_checkpoint_path(self, task_id: Optional[str]) -> Path:
+        """Use env.ckpt without motions and env_<task_id>.ckpt for a motion file."""
+        return self.root_dir / (
+            "env.ckpt" if task_id is None else f"env_{task_id}.ckpt"
+        )
+
+    def _load_environment_checkpoint(self) -> bool:
+        """Load the saved environment state for the selected motion shard."""
+        env_checkpoint = self._env_checkpoint_path(self.env.get_task_id())
+        if not env_checkpoint.exists():
+            return False
+
+        print(f"Loading env checkpoint: {env_checkpoint}")
+        env_state_dict = torch.load(
+            env_checkpoint, map_location=self.device, weights_only=False
+        )
+        self.env.load_state_dict(env_state_dict)
+        return True
 
     def load_parameters(self, state_dict, load_training_state: bool = True):
         """Load agent parameters from state dictionary.
@@ -329,13 +373,16 @@ class BaseAgent:
 
     def _load_model_state_dict(self, model_state_dict):
         """Load model parameters from a checkpoint model state dictionary."""
+        model_state_dict = prepare_model_state_dict(self.model, model_state_dict)
         materialize_lazy_running_stats_from_state_dict(self.model, model_state_dict)
         self.model.materialize_from_state_dict(model_state_dict)
         self.model.load_state_dict(model_state_dict)
 
     def _after_load_model_state_dict(self, state_dict) -> None:
         """Hook for model-load adjustments that are not training state."""
-        if getattr(self.config, "freeze_actor_obs_norm", False):
+        # getattr on self too: model-load hooks also run on partially built
+        # agents (inference loaders, PEFT setup) that never set a config.
+        if getattr(getattr(self, "config", None), "freeze_actor_obs_norm", False):
             from protomotions.agents.common.common import NormObsBase
 
             actor = getattr(self.model, "_actor", None)
@@ -370,6 +417,12 @@ class BaseAgent:
             if "evaluator" in state_dict:
                 self.evaluator.load_state_dict(state_dict["evaluator"])
 
+        if (
+            self.motion_lib.config.motion_file_switch_mode
+            is not MotionFileSwitchMode.FIXED
+        ):
+            self.motion_shard_cycle = state_dict["motion_shard_cycle"]
+
     # -----------------------------
     # Model Saving and State Dict
     # -----------------------------
@@ -400,6 +453,12 @@ class BaseAgent:
 
         if self.evaluator is not None:
             extra_state_dict["evaluator"] = self.evaluator.get_state_dict()
+
+        if (
+            self.motion_lib.config.motion_file_switch_mode
+            is not MotionFileSwitchMode.FIXED
+        ):
+            extra_state_dict["motion_shard_cycle"] = self.motion_shard_cycle
 
         state_dict.update(extra_state_dict)
         return state_dict
@@ -456,20 +515,8 @@ class BaseAgent:
         self.fabric.call("on_save_checkpoint_start", self)
 
         save_dir = self.root_dir
+        save_dir.mkdir(parents=True, exist_ok=True)
         state_dict = self.get_state_dict({})
-        inference_state_dict = None
-        if self.config.save_inference_checkpoint and self.fabric.global_rank == 0:
-            inference_state_dict = self.get_inference_state_dict(
-                {},
-                model_state_dict=state_dict["model"],
-            )
-
-        # Rank 0 saves the main checkpoint (shared weights across all ranks)
-        if self.fabric.global_rank == 0:
-            torch.save(state_dict, save_dir / checkpoint_name)
-            log.info(f"Saved checkpoint: {save_dir / checkpoint_name}")
-            if inference_state_dict is not None:
-                self.save_inference_checkpoint(checkpoint_name, inference_state_dict)
 
         # Save environment checkpoint for unique task IDs
         task_id = self.env.get_task_id()
@@ -483,16 +530,37 @@ class BaseAgent:
                 seen_task_ids.add(tid)
                 rank_to_task_id[rank] = tid
 
-        if self.fabric.global_rank in rank_to_task_id:
-            env_checkpoint = save_dir / f"env_{task_id}.ckpt"
-            env_state_dict = self.env.get_state_dict()
-            torch.save(env_state_dict, env_checkpoint)
-            log.info(
-                f"Saved env checkpoint: {env_checkpoint}, rank {self.fabric.global_rank}"
-            )
+        env_error = None
+        try:
+            if self.fabric.global_rank in rank_to_task_id:
+                env_checkpoint = self._env_checkpoint_path(task_id)
+                env_state_dict = self.env.get_state_dict()
+                torch.save(env_state_dict, env_checkpoint)
+                log.info(
+                    f"Saved env checkpoint: {env_checkpoint}, rank {self.fabric.global_rank}"
+                )
+        except Exception as error:
+            env_error = error
+        raise_if_any_rank_failed(env_error, "Environment checkpoint save", self.device)
 
-        # All ranks wait for saves to complete
-        dist.barrier()
+        inference_state_dict = None
+        checkpoint_error = None
+        try:
+            if self.fabric.global_rank == 0:
+                if self.config.save_inference_checkpoint:
+                    inference_state_dict = self.get_inference_state_dict(
+                        {},
+                        model_state_dict=state_dict["model"],
+                    )
+                torch.save(state_dict, save_dir / checkpoint_name)
+                log.info(f"Saved checkpoint: {save_dir / checkpoint_name}")
+                if inference_state_dict is not None:
+                    self.save_inference_checkpoint(
+                        checkpoint_name, inference_state_dict
+                    )
+        except Exception as error:
+            checkpoint_error = error
+        raise_if_any_rank_failed(checkpoint_error, "Agent checkpoint save", self.device)
 
         # Check high score consistency
         hs_tensor = torch.tensor(
@@ -504,19 +572,26 @@ class BaseAgent:
             g.item() == gathered[0].item() for g in gathered
         ), "New high score flag should be the same across all ranks."
 
-        if new_high_score:
-            if self.fabric.global_rank == 0:
+        score_error = None
+        try:
+            if new_high_score and self.fabric.global_rank == 0:
                 torch.save(state_dict, save_dir / "score_based.ckpt")
                 if inference_state_dict is not None:
                     self.save_inference_checkpoint(
                         "score_based.ckpt",
                         inference_state_dict,
                     )
+        except Exception as error:
+            score_error = error
+        raise_if_any_rank_failed(score_error, "High-score checkpoint save", self.device)
+
+        if new_high_score:
             log.info(
                 f"New best performing controller found with score {self.best_evaluated_score}. "
                 f"Model saved to {save_dir / 'score_based.ckpt'}"
             )
 
+        dist.barrier()
         self.fabric.call("on_save_checkpoint_end", self)
 
     # -----------------------------
@@ -566,15 +641,17 @@ class BaseAgent:
         Declared rollout state gets an extra validation step so state reset,
         rollout writes, and replay storage cannot silently drift apart.
         """
-        self.model_output_keys = self.model.experience_buffer_keys()
-        rollout_state_specs_fn = getattr(
-            self.model,
-            "_rollout_state_specs_recursive",
-            None,
-        )
-        rollout_state_specs = (
-            rollout_state_specs_fn() if rollout_state_specs_fn is not None else {}
-        )
+        rollout_state_specs = self.model._rollout_state_specs_recursive()
+        # An agent-injected input such as the per-motion ``global_motion_id``
+        # is both an observation and a declared model output. The rollout
+        # already stores it from the observations every step, so it is dropped
+        # from the model-output list: registering or writing it twice trips the
+        # buffer's duplicate and write-count checks.
+        self.model_output_keys = [
+            key
+            for key in self.model.experience_buffer_keys()
+            if key not in getattr(self, "_observation_buffer_keys", set())
+        ]
         for key in self.model_output_keys:
             value = output_td[key]
             if not isinstance(value, torch.Tensor):
@@ -623,6 +700,44 @@ class BaseAgent:
 
         return output_td
 
+    def setup_experience_buffer(self, obs) -> TensorDict:
+        """Create the experience buffer and register every key a rollout writes.
+
+        ``obs`` is what ``env.reset`` returned. The environment's observation
+        keys (with the agent info) are registered from it; the model's output
+        keys from one forward in eval mode under ``no_grad``
+        (``_eval_model_for_buffer_registration``: no normalizer update, no
+        distributed collective; the lazy modules were materialized in
+        ``setup``), through ``_register_model_output_keys``, which checks a
+        declared rollout state's shape and dtype against its spec; then the
+        rewards, the dones and the algorithm's own keys. ``fit()`` runs this
+        once before the first rollout; the recipe build stage runs it on a
+        one-env build to prove the same registration. Returns the forward's
+        output.
+        """
+        self.experience_buffer = ExperienceBuffer(
+            self.num_envs, self.num_steps, device=self.device
+        )
+        obs = self.add_agent_info_to_obs(obs)
+        obs_td = self.obs_dict_to_tensordict(obs)
+        self._observation_buffer_keys = set(obs_td.keys())
+        for key, env_tensor in obs_td.items():
+            self.experience_buffer.register_key(
+                key, shape=env_tensor.shape[1:], dtype=env_tensor.dtype
+            )
+        with self._eval_model_for_buffer_registration(), torch.no_grad():
+            output_td = self.model(obs_td)
+            # Track which keys are model outputs (not from environment).
+            self._register_model_output_keys(output_td)
+            log.info(f"Auto-registered model output keys: {self.model_output_keys}")
+        self.experience_buffer.register_key("rewards")
+        if self.config.normalize_rewards:
+            self.experience_buffer.register_key("unnormalized_rewards")
+        self.experience_buffer.register_key("dones", dtype=torch.long)
+        self.register_algorithm_experience_buffer_keys()
+        self.register_algorithm_experience_buffer_keys_from_obs(obs_td)
+        return output_td
+
     def fit(self):
         """Main training loop for the agent.
 
@@ -641,45 +756,35 @@ class BaseAgent:
         Note:
             This is the main entry point for training. Call setup() before fit().
         """
-        # Setup experience buffer
-        self.experience_buffer = ExperienceBuffer(
-            self.num_envs, self.num_steps, device=self.device
-        )
+        self._before_fit()
 
-        # Get initial observations from environment
+        # Size the experience buffer on the first observations.
         obs, _ = self.env.reset()
-        obs = self.add_agent_info_to_obs(obs)
-        obs_td = self.obs_dict_to_tensordict(obs)
-
-        # Register environment observation keys
-        for key, env_tensor in obs_td.items():
-            shape = env_tensor.shape
-            dtype = env_tensor.dtype
-            self.experience_buffer.register_key(key, shape=shape[1:], dtype=dtype)
-
-        # Auto-register model output keys with setup-only inference. Keep this
-        # in eval mode so normalizers do not update or run distributed collectives.
-        with self._eval_model_for_buffer_registration(), torch.no_grad():
-            output_td = self.model(obs_td)
-
-            # Track which keys are model outputs (not from environment).
-            self._register_model_output_keys(output_td)
-
-            log.info(f"Auto-registered model output keys: {self.model_output_keys}")
-
-        # Basic keys always needed
-        self.experience_buffer.register_key("rewards")
-        if self.config.normalize_rewards:
-            self.experience_buffer.register_key("unnormalized_rewards")
-        self.experience_buffer.register_key("dones", dtype=torch.long)
-        self.register_algorithm_experience_buffer_keys()
-        self.register_algorithm_experience_buffer_keys_from_obs(obs_td)
+        self.setup_experience_buffer(obs)
 
         # Force reset on fit start
         done_indices = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
         if self.fit_start_time is None:
             self.fit_start_time = time.time()
         self.fabric.call("on_fit_start", self)
+
+        # Guarantee last.ckpt exists once training is reached: a resume point for a
+        # long first epoch, and the signal the cluster retry harness reads
+        # (scripts/cluster/retry_lib.sh) to tell "reached training" from a flaky
+        # scene build. Write it ONLY when absent. On a resume the loaded checkpoint
+        # already is the resume point, and re-writing here every attempt would
+        # advance last.ckpt's mtime with no real progress -- which the retry loop
+        # would misread as "training advanced", resetting its no-progress and
+        # exception-repeat counters and so masking a deterministic first-epoch crash
+        # instead of fast-failing it. Broadcast rank 0's view so every rank makes the
+        # SAME call: save() runs distributed collectives, and a split decision would
+        # deadlock. Safe to save here -- the forward pass during buffer registration
+        # above already materialized every LazyLinear parameter.
+        need_initial_ckpt = self.fabric.broadcast(
+            not (self.root_dir / "last.ckpt").exists()
+        )
+        if need_initial_ckpt:
+            self.save(checkpoint_name="last.ckpt")
 
         while self.current_epoch < self.max_epochs:
             self.epoch_start_time = time.time()
@@ -765,37 +870,30 @@ class BaseAgent:
             if self.current_epoch % self.config.save_last_checkpoint_every == 0:
                 self.save(checkpoint_name="last.ckpt")
 
-            if (
+            scheduled_eval_due = (
                 self.evaluator is not None
                 and self.evaluator.config.eval_metrics_every is not None
-                and (
-                    self.current_epoch > 0
-                    and self.current_epoch % self.evaluator.config.eval_metrics_every
-                    == 0
-                )
-                or self.just_loaded_checkpoint_should_evaluate
-            ):
+                and self.current_epoch > 0
+                and self.current_epoch % self.evaluator.config.eval_metrics_every == 0
+            )
+            checkpoint_eval_due = self.just_loaded_checkpoint_should_evaluate
+            should_evaluate = self.evaluator is not None and (
+                scheduled_eval_due or checkpoint_eval_due
+            )
+            if should_evaluate:
                 self.fabric.call("on_eval_start", self)
 
-                eval_log_dict, evaluated_score, num_eval_items = (
-                    self.evaluator.evaluate()
-                )
+                result = self.evaluator.evaluate()
+                self.evaluator.update_training_state(result)
                 self.fabric.call("on_eval_end", self)
 
                 # Aggregate eval metrics across ranks weighted by num_eval_items
                 # (number of motions evaluated), not num_envs. This ensures
                 # proper averaging when ranks evaluate different motion counts
                 # (e.g., co-training with heterogeneous motion libraries).
-                eval_log_dict = aggregate_scalar_metrics(
-                    eval_log_dict, self.fabric, weight=num_eval_items
+                eval_log_dict, evaluated_score = aggregate_evaluation_results(
+                    result.logs, result.score, result.num_items, self.fabric
                 )
-                if evaluated_score is not None:
-                    score_dict = aggregate_scalar_metrics(
-                        {"_score": evaluated_score},
-                        self.fabric,
-                        weight=num_eval_items,
-                    )
-                    evaluated_score = score_dict["_score"]
 
                 if evaluated_score is not None:
                     if (
@@ -820,9 +918,24 @@ class BaseAgent:
                 self.env.max_episode_length = max_episode_length
             self.env.on_epoch_end(self.current_epoch)
 
+            should_restart = False
+            if scheduled_eval_due and not checkpoint_eval_due:
+                should_restart, switched_live = advance_motion_shard_after_evaluation(
+                    self, restart=self.should_stop
+                )
+                if switched_live:
+                    done_indices = torch.arange(
+                        self.num_envs, device=self.device, dtype=torch.long
+                    )
+
             if self.should_stop:
                 self.fabric.call("on_training_stop", self)
-                self.save(checkpoint_name="last.ckpt")
+                if not should_restart:
+                    self.save(checkpoint_name="last.ckpt")
+                return
+
+            if should_restart:
+                self.fabric.call("on_fit_end", self)
                 return
 
         self.time_report.report()
@@ -996,7 +1109,21 @@ class BaseAgent:
 
     def optimize_model(self) -> Dict:
         self.pre_process_dataset()
-        dataset = self.process_dataset(self.experience_buffer.make_dict())
+        # Build targets before flattening, while adjacent times still belong to
+        # known environments. Use the buffer's same env-major flattening below.
+        rollout = dict(self.experience_buffer.named_buffers())
+        with torch.no_grad():
+            model_targets = self.model.build_training_targets(rollout)
+        data = self.experience_buffer.make_dict()
+        for key, value in model_targets.items():
+            if key in data:
+                raise ValueError(f"Model training target overwrites rollout key: {key}")
+            if value.shape[:2] != (self.num_steps, self.num_envs):
+                raise ValueError(
+                    f"Model training target {key} has invalid time/env shape"
+                )
+            data[key] = swap_and_flatten01(value)
+        dataset = self.process_dataset(data)
         self.train()
         training_log_dict = {}
 

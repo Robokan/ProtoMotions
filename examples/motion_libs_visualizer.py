@@ -11,6 +11,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+# registered_robot_names() only globs the robot_configs directory; it does not
+# import RobotConfig or torch, so it is safe to use here before the simulator.
+from protomotions.launch.startup import run_reporting_failures  # noqa: E402
+from protomotions.robot_configs.factory import registered_robot_names
+
 FPS = 30
 
 # Parse arguments first (argparse is safe, doesn't import torch)
@@ -31,28 +36,12 @@ parser.add_argument(
     default="isaacgym",
     help="Simulator to use (isaacgym, isaaclab, newton)",
 )
-def _known_robots():
-    """Robot names the factory can build, from robot_configs/*.py.
-
-    Derived rather than hand-listed: this used to be a literal that drifted
-    from ROBOT_SPECS below, so adding utahraptor to one and not the other got
-    past argparse and then died with KeyError after a 14-second Isaac boot.
-    """
-    from pathlib import Path
-
-    d = Path(__file__).resolve().parent.parent / "protomotions" / "robot_configs"
-    return sorted(
-        p.stem for p in d.glob("*.py")
-        if p.stem not in ("__init__", "base", "factory")
-    )
-
-
 parser.add_argument(
     "--robot",
     type=str,
-    choices=_known_robots(),
+    choices=registered_robot_names(),
     default="g1",
-    help="Robot to load (any robot_configs/<name>.py)",
+    help="Robot to load (any registered robot)",
 )
 parser.add_argument("--headless", action="store_true", help="Run in headless mode")
 parser.add_argument(
@@ -231,6 +220,10 @@ from protomotions.simulator.base_simulator.config import (  # noqa: E402
     MarkerConfig,
     MarkerState,
 )
+from protomotions.simulator.base_simulator.simulator_state import (  # noqa: E402
+    RobotState,
+    StateConversion,
+)
 from protomotions.simulator.factory import simulator_config  # noqa: E402
 from protomotions.robot_configs.factory import robot_config  # noqa: E402
 from protomotions.robot_configs.base import ControlType  # noqa: E402
@@ -256,48 +249,9 @@ class RobotSpec:
 
 
 # Define robot specifications
-ROBOT_SPECS = {
-    "g1": RobotSpec(
-        viz_bodies=[],
-    ),
-    "rigv1": RobotSpec(
-        viz_bodies=[],
-    ),
-    "atlas": RobotSpec(
-        viz_bodies=[],
-    ),
-    "h1_2": RobotSpec(
-        viz_bodies=[],
-    ),
-    "smpl": RobotSpec(
-        viz_bodies=[],
-    ),
-    "soma23": RobotSpec(
-        viz_bodies=[],
-    ),
-    "t800": RobotSpec(
-        viz_bodies=[],
-    ),
-    "samurai": RobotSpec(
-        viz_bodies=[],
-    ),
-    "raptor": RobotSpec(
-        viz_bodies=[],
-    ),
-    "tiger": RobotSpec(
-        viz_bodies=[],
-    ),
-    "go2": RobotSpec(
-        viz_bodies=[],
-    ),
-    "anymal_d": RobotSpec(
-        viz_bodies=[],
-    ),
-    "dog_v2": RobotSpec(
-        viz_bodies=[],
-    ),
-}
-
+# No robot needs visualization bodies here; build one empty spec per registered
+# robot so a new robot works without editing this file.
+ROBOT_SPECS = {name: RobotSpec(viz_bodies=[]) for name in registered_robot_names()}
 
 # ----- Smoothness Metrics Implementation -----
 def _diff(x, dt):
@@ -410,7 +364,7 @@ def create_checkerboard_ground(
         asset_path = os.path.join(checkerboard_dir, "checkerboard_ground.usda")
         asset_type = "USD"
     else:
-        # IsaacGym, Newton, Genesis use URDF
+        # IsaacGym, Newton, MuJoCo use URDF
         asset_path = os.path.join(checkerboard_dir, "checkerboard_ground.urdf")
         asset_type = "URDF"
 
@@ -466,6 +420,36 @@ def create_checkerboard_ground(
     )
 
 
+# ----- Clip lookup across libraries -----
+# A predicted motion library saved by evaluation can stop a failed clip at the
+# failing frame and stores no frames at all for clips that never played, so the
+# same clip can be shorter, or empty, in one library than in the one beside it.
+
+
+def _longest_clip_length(motion_libs, motion_idx: int) -> int:
+    """Number of frames in the longest copy of a clip across all libraries."""
+    return max(
+        int(motion_lib.get_motion_num_frames(None)[motion_idx])
+        for motion_lib in motion_libs
+    )
+
+
+def _exact_frame_state(motion_lib, motion_idx, frame: int):
+    """Look up one frame of a clip, holding the clip's last frame past its end.
+
+    Clips are stored back to back, so reading past the end of a short clip would
+    return the next clip's frames (or run off the end of the stored data for the
+    last clip). Each library is therefore clamped to its own last frame. Returns
+    None when this library has no frames for the clip, so the caller can leave
+    that library out instead of drawing some other clip's pose.
+    """
+    num_frames = int(motion_lib.get_motion_num_frames(motion_idx)[0])
+    if num_frames == 0:
+        return None
+    frame_tensor = torch.tensor([min(frame, num_frames - 1)], device=motion_idx.device)
+    return motion_lib.get_motion_state_exact_frame(motion_idx, frame_tensor)
+
+
 class MotionVisualizerSmoothness:
     def __init__(
         self,
@@ -510,6 +494,7 @@ class MotionVisualizerSmoothness:
         # support geometry: the manifest's boxes are stamped in each clip's
         # raw capture coordinates (offset by its cell anchor), so translating
         # the motions would slide them off their platforms.
+        self.library_origins_xy = []
         if not args.support_manifest:
             # A real Terrain always backs this visualizer now (see below),
             # and its default grid is huge (10x10 20m tiles + 40m border =
@@ -530,16 +515,24 @@ class MotionVisualizerSmoothness:
                 target_xy = target_xy + torch.tensor([1.0 * i, 0.0], device=self.device)
                 print(f"Translating motion library {i} to terrain center {target_xy}")
                 motion_lib.translate_all_motions_to_origin(target_xy)
+                self.library_origins_xy.append(target_xy)
+        else:
+            # Raw capture coordinates; parked (empty-clip) libraries sit at
+            # the world origin offset per library.
+            for i in range(len(self.motion_libs)):
+                self.library_origins_xy.append(
+                    torch.tensor([1.0 * i, 0.0], device=self.device)
+                )
 
         # Motion playback state
         self.current_motion_idx = 0
         self.current_frame = 0
-        # Use the first motion lib to determine total motions and current motion length
+        # Use the first motion lib to determine total motions. Libraries saved by
+        # evaluation can hold a shorter (or empty) copy of a clip, so play each
+        # clip for as long as its longest copy.
         self.total_motions = self.motion_libs[0].num_motions()
-        self.current_motion_length = (
-            self.motion_libs[0]
-            .get_motion_num_frames(None)[self.current_motion_idx]
-            .item()
+        self.current_motion_length = _longest_clip_length(
+            self.motion_libs, self.current_motion_idx
         )
 
         print(
@@ -640,16 +633,12 @@ class MotionVisualizerSmoothness:
                 f"Support terrain ready: {len(self._support_origins)} clip(s) "
                 f"have stamped geometry"
             )
-        else:
-            print("Flat terrain ready")
             if self._support_origins:
                 # Start on a supported clip -- clip 0 is almost always flat,
                 # which defeats the point of asking for this mode.
                 self.current_motion_idx = sorted(self._support_origins.keys())[0]
-                self.current_motion_length = (
-                    self.motion_libs[0]
-                    .get_motion_num_frames(None)[self.current_motion_idx]
-                    .item()
+                self.current_motion_length = _longest_clip_length(
+                    self.motion_libs, self.current_motion_idx
                 )
             else:
                 print(
@@ -657,6 +646,8 @@ class MotionVisualizerSmoothness:
                     "check the manifest keys match this motion file's "
                     "internal clip names"
                 )
+        else:
+            print("Flat terrain ready")
 
         # Get simulator class and instantiate
         SimulatorClass = get_class(self.simulator_cfg._target_)
@@ -833,10 +824,8 @@ class MotionVisualizerSmoothness:
         else:
             self.current_motion_idx = (self.current_motion_idx + 1) % self.total_motions
         self.current_frame = 0
-        self.current_motion_length = (
-            self.motion_libs[0]
-            .get_motion_num_frames(None)[self.current_motion_idx]
-            .item()
+        self.current_motion_length = _longest_clip_length(
+            self.motion_libs, self.current_motion_idx
         )
 
         print(
@@ -858,20 +847,23 @@ class MotionVisualizerSmoothness:
         )
         dt = 1.0 / FPS
 
+        if self.current_motion_length == 0:
+            print(f"Motion {self.current_motion_idx} has no frames in any library")
+            self.precomputed_smoothness = None
+            return
+
         # Load all frames for all environments
         all_positions = []
         all_velocities = []
 
         for frame_idx in range(self.current_motion_length):
-            frame_tensor = torch.tensor([frame_idx], device=self.device)
-
             # Get state for all environments
             pos_list = []
             vel_list = []
-            for motion_lib in self.motion_libs:
-                state = motion_lib.get_motion_state_exact_frame(
-                    motion_idx, frame_tensor
-                )
+            for env_id, motion_lib in enumerate(self.motion_libs):
+                state = _exact_frame_state(motion_lib, motion_idx, frame_idx)
+                if state is None:
+                    state = self._parked_state(env_id)
                 pos_list.append(state.rigid_body_pos[0])  # [num_bodies, 3]
                 if state.rigid_body_vel is not None:
                     vel_list.append(state.rigid_body_vel[0])
@@ -937,12 +929,30 @@ class MotionVisualizerSmoothness:
         self.precomputed_smoothness = smoothness_scores
         print(f"Smoothness pre-computed for {T} frames")
 
+    def _parked_state(self, env_id: int) -> RobotState:
+        """Pose for a library with no frames for the current clip.
+
+        The robot is moved far below the ground at its library's origin, the
+        same way hidden markers are, so nothing is drawn for that library.
+        """
+        num_bodies = self.kinematic_info.num_bodies
+        rigid_body_pos = torch.zeros(1, num_bodies, 3, device=self.device)
+        rigid_body_pos[..., :2] = self.library_origins_xy[env_id]
+        rigid_body_pos[..., 2] = -100.0
+        rigid_body_rot = torch.zeros(1, num_bodies, 4, device=self.device)
+        rigid_body_rot[..., 3] = 1.0  # identity, xyzw
+        return RobotState(
+            dof_pos=torch.zeros(1, self.kinematic_info.num_dofs, device=self.device),
+            rigid_body_pos=rigid_body_pos,
+            rigid_body_rot=rigid_body_rot,
+            state_conversion=StateConversion.COMMON,
+        )
+
     def _get_current_pose(self):
         """Get the current pose for the selected motion and frame using MotionLib API for all environments"""
         motion_idx = torch.tensor(
             [self.current_motion_idx], device=self.device, dtype=torch.long
         )
-        clamped_frame = min(self.current_frame, self.current_motion_length - 1)
 
         # Get poses from all motion libraries
         dof_pos_list = []
@@ -950,10 +960,10 @@ class MotionVisualizerSmoothness:
         rigid_body_rot_list = []
         rigid_body_vel_list = []
 
-        for motion_lib in self.motion_libs:
-            state = motion_lib.get_motion_state_exact_frame(
-                motion_idx, torch.tensor([clamped_frame], device=self.device)
-            )
+        for env_id, motion_lib in enumerate(self.motion_libs):
+            state = _exact_frame_state(motion_lib, motion_idx, self.current_frame)
+            if state is None:
+                state = self._parked_state(env_id)
             dof_pos_list.append(state.dof_pos[0])
             rigid_body_pos_list.append(state.rigid_body_pos[0])
             rigid_body_rot_list.append(state.rigid_body_rot[0])
@@ -983,15 +993,12 @@ class MotionVisualizerSmoothness:
         motion_idx = torch.tensor(
             [self.current_motion_idx], device=self.device, dtype=torch.long
         )
-        clamped_frame = min(self.current_frame, self.current_motion_length - 1)
 
         # Get contact state from motion library
         contact_states = []
         for motion_lib in self.motion_libs:
-            state = motion_lib.get_motion_state_exact_frame(
-                motion_idx, torch.tensor([clamped_frame], device=self.device)
-            )
-            if state.rigid_body_contacts is not None:
+            state = _exact_frame_state(motion_lib, motion_idx, self.current_frame)
+            if state is not None and state.rigid_body_contacts is not None:
                 contact_states.append(state.rigid_body_contacts[0])  # [num_bodies]
             else:
                 # Fallback if no contact data
@@ -1606,9 +1613,15 @@ def main():
         visualizer.run()
     except KeyboardInterrupt:
         print("\nShutting down...")
-    finally:
-        visualizer.simulator.close()
+    except SystemExit as exit_request:
+        # A viewer may request a successful exit instead of ending its loop.
+        code = exit_request.code
+        if code is not None and (not isinstance(code, int) or code != 0):
+            raise
+
+    # Failure must reach the reporter before a backend close can terminate.
+    visualizer.simulator.close()
 
 
 if __name__ == "__main__":
-    main()
+    run_reporting_failures(main)

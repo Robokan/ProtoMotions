@@ -173,21 +173,25 @@ def play_frames(motion_lib, step: dict, clip_times: Tensor) -> Tuple[Tensor, Ten
     return _relative(state.rigid_body_pos, state.rigid_body_rot, step["origin_xy"], step["origin_rot"])
 
 
-def place_bodies(pos: Tensor, rot: Tensor, anchor_xy: Tensor, anchor_heading: Tensor, terrain):
-    """Relative body poses [N, B, *] put at each env's anchor, facing its heading."""
+def place_bodies(pos: Tensor, rot: Tensor, anchor_xy: Tensor, anchor_heading: Tensor, ground_height):
+    """Relative body poses [N, B, *] put at each env's anchor, facing its heading.
+
+    ``ground_height`` is the env's ground query (``TaskInputs.ground_height``:
+    points [n, 2] -> heights [n]).
+    """
     n, b, dev = pos.shape[0], pos.shape[1], pos.device
     spin = rotations.quat_from_angle_axis(anchor_heading, _up(n, dev), True)
     spin_b = spin.unsqueeze(1).expand(n, b, 4).reshape(-1, 4)
     out = rotations.quat_rotate(spin_b, pos.reshape(-1, 3), True).view(n, b, 3)
     out[..., :2] += anchor_xy.unsqueeze(1)
-    out[..., 2] += terrain.get_ground_heights(anchor_xy).view(n, 1)
+    out[..., 2] += ground_height(anchor_xy).view(n, 1)
     return out, rotations.quat_mul(spin_b, rot.reshape(-1, 4), True).view(n, b, 4)
 
 
-def place(keyframe: dict, anchor_xy: Tensor, anchor_heading: Tensor, terrain) -> Tuple[Tensor, Tensor]:
+def place(keyframe: dict, anchor_xy: Tensor, anchor_heading: Tensor, ground_height) -> Tuple[Tensor, Tensor]:
     """A keyframe put at each env's anchor, facing its heading: [N, B, 3], [N, B, 4]."""
     n, b = anchor_xy.shape[0], keyframe["pos"].shape[0]
     return place_bodies(
         keyframe["pos"].unsqueeze(0).expand(n, b, 3), keyframe["rot"].unsqueeze(0).expand(n, b, 4),
-        anchor_xy, anchor_heading, terrain,
+        anchor_xy, anchor_heading, ground_height,
     )

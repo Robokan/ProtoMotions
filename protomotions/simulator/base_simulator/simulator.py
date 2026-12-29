@@ -4,7 +4,7 @@
 """Base simulator interface for physics engines.
 
 This module defines the abstract base class for physics simulators. It provides a
-unified interface across different physics engines (IsaacGym, IsaacLab, Genesis, Newton)
+unified interface across different physics engines (IsaacGym, IsaacLab, Newton, MuJoCo)
 while handling simulator-specific details in subclasses.
 
 Key Classes:
@@ -23,6 +23,8 @@ Key Features:
 from abc import ABC, abstractmethod
 import logging
 import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from typing import Dict, List, Optional, Any, Tuple, Callable
 
@@ -47,6 +49,7 @@ from protomotions.simulator.base_simulator.config import (
     SimBodyOrdering,
     ActionNoiseDomainRandomizationConfig,
     FrictionDomainRandomizationConfig,
+    BodyMassDomainRandomizationConfig,
     ObjectAssetDomainRandomizationConfig,
     CenterOfMassDomainRandomizationConfig,
     ProjectileConfig,
@@ -55,12 +58,36 @@ from protomotions.simulator.base_simulator.config import (
 from protomotions.robot_configs.base import ControlType, RobotConfig
 from protomotions.simulator.base_simulator.record import RecordingMixin
 from protomotions.simulator.base_simulator.user_interface import UserInterface
+from protomotions.simulator.base_simulator.contacts import ContactLayout
+from protomotions.assets import resolve_asset_root
+from protomotions.simulator.base_simulator.robot_mass_properties import (
+    prepare_robot_mjcf,
+)
+
+
+def convert_linear_velocity_reference(
+    linear_velocity: torch.Tensor,
+    angular_velocity: torch.Tensor,
+    source_offset_w: torch.Tensor,
+    target_offset_w: torch.Tensor,
+) -> torch.Tensor:
+    """Shift world linear velocity between explicitly declared points on a body.
+
+    Offsets are world-frame vectors measured from that body's link origin.
+    Declare each body's actual reference: zero for the link origin, or its
+    rotated live COM offset for the centre of mass. Mixed backend conventions
+    must not be treated as a uniform COM reference. Angular velocity is world
+    referenced and is unchanged by the shift.
+    """
+    return linear_velocity + torch.cross(
+        angular_velocity, target_offset_w - source_offset_w, dim=-1
+    )
 
 
 class Simulator(RecordingMixin, ABC):
     """Base class for physics simulators.
 
-    Provides a unified interface for different physics engines (IsaacGym, IsaacLab, Genesis, Newton).
+    Provides a unified interface for different physics engines (IsaacGym, IsaacLab, Newton, MuJoCo).
     Handles robot spawning, environment setup, scene management, terrain integration,
     and state management. Subclasses implement simulator-specific details while
     maintaining a consistent API.
@@ -99,6 +126,23 @@ class Simulator(RecordingMixin, ABC):
     # -------------------------
     # ⚙️ Group 1: Initialization & Configuration
     # -------------------------
+    def _get_robot_asset_path(self) -> str:
+        """Prepare robot inertia once, retaining temporary assets for its lifetime."""
+        if not hasattr(self, "_prepared_robot_asset_path"):
+            path = (
+                resolve_asset_root(self.robot_config.asset.asset_root)
+                / self.robot_config.asset.asset_file_name
+            )
+            self._robot_asset_directory = TemporaryDirectory(
+                prefix="protomotions-robot-"
+            )
+            self._prepared_robot_asset_path = (
+                prepare_robot_mjcf(path, self._robot_asset_directory.name)
+                if Path(path).suffix == ".xml"
+                else str(path)
+            )
+        return self._prepared_robot_asset_path
+
     def __init__(
         self,
         config: SimulatorConfig,
@@ -132,13 +176,53 @@ class Simulator(RecordingMixin, ABC):
         self.num_envs: int = self.config.num_envs
 
         self.control_type: ControlType = self.robot_config.control.control_type
-        self.decimation: int = self.config.sim.decimation
-        self.dt: float = self.decimation * 1.0 / self.config.sim.fps
+        # The policy's control rate is the robot's; physics steps per control
+        # step are derived from it and the backend's fps.
+        hz = self.robot_config.control_hz
+        fps = self.config.sim.fps
+        if fps is None:
+            raise ValueError(
+                f"{type(self).__name__}: sim.fps is not set; the robot's "
+                f"simulation_params must carry a concrete fps (None derives from "
+                f"control_hz via SimulatorParams.humanoid)"
+            )
+        if fps % hz != 0:
+            raise ValueError(
+                f"{type(self).__name__}: sim.fps={fps} is not a multiple of "
+                f"robot.control_hz={hz}"
+            )
+        self.decimation: int = fps // hz
+        self.dt: float = 1.0 / hz
+
+        latency_config = (
+            self.config.domain_randomization.latency
+            if self.config.domain_randomization is not None
+            else None
+        )
+        self._max_action_latency_ms = (
+            latency_config.max_latency_ms if latency_config is not None else 0.0
+        )
+        # One control interval is 1000 / control_hz ms; a longer action latency
+        # would delay the command past the step it belongs to.
+        if self._max_action_latency_ms > 1000.0 / hz:
+            raise ValueError(
+                "max_latency_ms must not exceed one control interval "
+                "(1000 / control_hz milliseconds)."
+            )
 
         self._num_bodies: int = self.robot_config.kinematic_info.num_bodies
         self._num_dof: int = self.robot_config.kinematic_info.num_dofs
         self._dof_names: List[str] = self.robot_config.kinematic_info.dof_names
         self._body_names: List[str] = self.robot_config.kinematic_info.body_names
+        self.contacts_enabled = bool(self.robot_config.contact_bodies)
+        if self.contacts_enabled:
+            self.contact_layout = ContactLayout.build(
+                self._body_names,
+                self.scene_lib.num_objects_per_scene,
+                self.config.projectile.num_projectiles,
+                contact_bodies=self.robot_config.contact_bodies,
+                contact_partners=self.robot_config.contact_partners,
+            )
         # Joint limits are now parsed from MJCF by pose_lib.py
         # Simulator-specific limits are only retrieved for verification via _get_simulator_dof_limits_for_verification()
 
@@ -169,6 +253,12 @@ class Simulator(RecordingMixin, ABC):
             self.robot_config.number_of_actions,
             device=self.device,
             dtype=torch.float,
+        )
+        self._sampled_action_latency_ms = torch.zeros(
+            self.num_envs, device=self.device, dtype=torch.float
+        )
+        self._action_latency_elapsed_ms = torch.zeros(
+            self.num_envs, device=self.device, dtype=torch.float
         )
         # Steps since last reset per env, for skipping accel clamp on first 2 steps
         self._steps_since_reset = torch.zeros(
@@ -205,6 +295,21 @@ class Simulator(RecordingMixin, ABC):
         self._create_simulation()
         # Setup data conversion and finalize
         self._finalize_setup()
+        if self.contacts_enabled:
+            # Read once to validate backend support and shape, but no forces
+            # have been measured for the initial episode yet.
+            forces = self._get_simulator_contact_forces()
+            expected = (
+                self.num_envs,
+                len(self.contact_layout.body_index),
+                len(self.contact_layout.partner_index),
+                3,
+            )
+            if forces.shape != expected:
+                raise ValueError(
+                    f"Contact matrix shape {tuple(forces.shape)} != {expected}"
+                )
+            self._contact_forces = torch.zeros_like(forces)
         self._initialized = True
 
     @abstractmethod
@@ -287,6 +392,9 @@ class Simulator(RecordingMixin, ABC):
             push_cfg = self.config.domain_randomization.push
 
         self._push_enabled = push_cfg is not None
+        # Whether the config has push randomization at all; set_push_enabled
+        # may only turn pushes back on when it does.
+        self._has_push_randomization = self._push_enabled
 
         if self._push_enabled:
             self._simulation_time = torch.zeros(self.num_envs, device=self.device)
@@ -299,6 +407,35 @@ class Simulator(RecordingMixin, ABC):
                 push_cfg.max_angular_velocity, device=self.device, dtype=torch.float
             )
             self._schedule_push(torch.arange(self.num_envs, device=self.device))
+
+    @property
+    def push_enabled(self) -> bool:
+        """Whether push randomization is applied (see set_push_enabled)."""
+        return self._push_enabled
+
+    @property
+    def has_push_randomization(self) -> bool:
+        """Whether the config has push randomization, so pushes can be enabled."""
+        return self._has_push_randomization
+
+    def set_push_enabled(self, enabled: bool) -> None:
+        """Switch push randomization on or off and leave the pending push
+        schedule untouched.
+
+        Only the flag changes: no push is rescheduled and no random number is
+        drawn, so re-enabling resumes the pushes that were pending when they
+        were switched off. Disabling is always allowed; enabling pushes on a
+        simulator whose config has no push randomization raises ``ValueError``
+        because no push schedule exists.
+        """
+        enabled = bool(enabled)
+        if enabled and not self._has_push_randomization:
+            raise ValueError(
+                "cannot enable pushes: the simulator config has no push "
+                "randomization (domain_randomization.push), so no push schedule "
+                "exists"
+            )
+        self._push_enabled = enabled
 
     def _schedule_push(self, env_ids: torch.Tensor) -> None:
         """Schedule next push time for specified environments."""
@@ -334,6 +471,7 @@ class Simulator(RecordingMixin, ABC):
         ) * self._push_max_ang_vel
 
         self._apply_root_velocity_impulse(lin_vel, ang_vel, due_env_ids)
+        self._invalidate_state_cache()
         self._schedule_push(due_env_ids)
 
     @abstractmethod
@@ -345,7 +483,8 @@ class Simulator(RecordingMixin, ABC):
     ) -> None:
         """Apply velocity impulse to robot root.
 
-        Adds the given velocities to the robot's current root velocities.
+        Adds the given world-axis velocities to the robot's current root_vel,
+        the link-origin linear velocity, and root_ang_vel.
 
         Args:
             linear_velocity: Linear velocity impulse [num_envs, 3] in m/s.
@@ -426,7 +565,8 @@ class Simulator(RecordingMixin, ABC):
         self._proj_sim_time = torch.zeros(self.num_envs, device=self.device)
 
         self._create_projectiles(self._proj_config)
-        self._hide_all_projectiles()
+        if N > 0:
+            self._hide_all_projectiles()
 
     def _throw_projectile(self) -> None:
         """J-key handler: launch next projectile cube at each robot.
@@ -437,6 +577,8 @@ class Simulator(RecordingMixin, ABC):
         3. Lead the target by adding robot XY velocity to launch velocity
         """
         cfg = self._proj_config
+        if cfg.num_projectiles == 0:
+            return
         all_env_ids = torch.arange(self.num_envs, device=self.device)
         cube_idx = self._proj_next_idx.clone()
 
@@ -498,7 +640,13 @@ class Simulator(RecordingMixin, ABC):
 
         env_indices, proj_indices = torch.where(expired_mask)
         hide_pos = torch.zeros(len(env_indices), 3, device=self.device)
+        hide_pos[:, 0] = env_indices.to(hide_pos.dtype) * float(
+            self._proj_config.num_projectiles
+        ) + proj_indices.to(hide_pos.dtype)
         hide_pos[:, 2] = self._proj_config.hide_z
+        hide_pos[:, 2] -= self._proj_config.hide_spacing * proj_indices.to(
+            hide_pos.dtype
+        )
         zero_rot = torch.zeros(len(env_indices), 4, device=self.device)
         zero_rot[:, 3] = 1.0
         zero_vel = torch.zeros(len(env_indices), 3, device=self.device)
@@ -513,7 +661,8 @@ class Simulator(RecordingMixin, ABC):
         self._proj_sim_time[env_ids] = 0.0
         self._proj_throw_time[env_ids] = float("-inf")
         self._proj_next_idx[env_ids] = 0
-        self._hide_projectiles_for_envs(env_ids)
+        if self._proj_config.num_projectiles > 0:
+            self._hide_projectiles_for_envs(env_ids)
 
     def _hide_all_projectiles(self) -> None:
         """Move all projectiles underground."""
@@ -529,9 +678,9 @@ class Simulator(RecordingMixin, ABC):
         colocating every projectile rigid body at one world point causes a
         broadphase / actor-aliasing pathology in PhysX (issue #210) where the
         projectile's hide pose ends up stamped onto unrelated scene-object
-        bodies on a subsequent physics step. Spreading by 1m per slot keeps
-        each cube actor in a distinct world cell, breaking the aliasing while
-        leaving projectiles equally hidden from active gameplay.
+        bodies on a subsequent physics step. Spreading each slot by the
+        configured hide_spacing keeps every cube in a distinct world cell,
+        breaking the aliasing while leaving projectiles hidden from gameplay.
         """
         N = self._proj_config.num_projectiles
         num_e = len(env_ids)
@@ -543,6 +692,9 @@ class Simulator(RecordingMixin, ABC):
         hide_pos = torch.zeros(len(env_expanded), 3, device=self.device)
         hide_pos[:, 0] = env_expanded.float() * float(N) + proj_expanded.float()
         hide_pos[:, 2] = self._proj_config.hide_z
+        hide_pos[:, 2] -= self._proj_config.hide_spacing * proj_expanded.to(
+            hide_pos.dtype
+        )
         zero_rot = torch.zeros(len(env_expanded), 4, device=self.device)
         zero_rot[:, 3] = 1.0
         zero_vel = torch.zeros(len(env_expanded), 3, device=self.device)
@@ -830,7 +982,9 @@ class Simulator(RecordingMixin, ABC):
         # already fired once on the rising edge; this adds the held frames.
         for binding, fn in getattr(self, "_orbit_bindings", ()):
             try:
-                if binding.down:
+                # KeyBinding.down is a method; the fork called it as an
+                # attribute (always truthy), so every sweep fired each frame.
+                if binding.down():
                     fn()
             except Exception:  # noqa: BLE001 -- backend without level state
                 pass
@@ -907,6 +1061,52 @@ class Simulator(RecordingMixin, ABC):
             return self._common_actions[env_ids]
         return self._common_actions
 
+    def save_state(self) -> Dict[str, torch.Tensor]:
+        """Snapshot simulator-side temporal state mutated by stepping.
+
+        Physical robot/object state is saved separately by ``BaseEnv``. These
+        tensors are the last measured contact matrix, commands, latency, reset
+        age, pushes, and projectile clocks that must agree with the physical
+        state when evaluation returns. This is a snapshot, not contact history.
+        """
+        names = (
+            "_contact_forces",
+            "_common_actions",
+            "_previous_actions",
+            "_prev_prev_actions",
+            "_sampled_action_latency_ms",
+            "_action_latency_elapsed_ms",
+            "_steps_since_reset",
+            "_simulation_time",
+            "_push_next_time",
+            "_proj_next_idx",
+            "_proj_throw_time",
+            "_proj_sim_time",
+        )
+        return {
+            name: getattr(self, name).detach().clone()
+            for name in names
+            if torch.is_tensor(getattr(self, name, None))
+        }
+
+    def restore_state(self, state: Dict[str, torch.Tensor]) -> None:
+        """Restore a snapshot returned by :meth:`save_state`."""
+        for name, saved in state.items():
+            current = getattr(self, name, None)
+            if not torch.is_tensor(current):
+                raise KeyError(f"Simulator runtime tensor no longer exists: {name}")
+            if (
+                current.shape != saved.shape
+                or current.dtype != saved.dtype
+                or current.device != saved.device
+            ):
+                raise ValueError(
+                    f"Simulator runtime tensor changed contract for {name}: "
+                    f"{tuple(current.shape)}/{current.dtype}/{current.device} != "
+                    f"{tuple(saved.shape)}/{saved.dtype}/{saved.device}"
+                )
+            current.copy_(saved)
+
     def step(
         self,
         common_actions: torch.Tensor,
@@ -934,9 +1134,18 @@ class Simulator(RecordingMixin, ABC):
         if self.config.pd_target_max_accel is not None:
             self._apply_accel_clamp()
 
+        if self._max_action_latency_ms > 0.0:
+            self._sampled_action_latency_ms.uniform_(0.0, self._max_action_latency_ms)
+            # A reset must not blend the first command with action history from
+            # the previous episode.
+            self._sampled_action_latency_ms[self._steps_since_reset == 0] = 0.0
+            self._action_latency_elapsed_ms.zero_()
+
         self._steps_since_reset += 1
         self._physics_step()
         self._invalidate_state_cache()
+        if self.contacts_enabled:
+            self._contact_forces = self._get_simulator_contact_forces()
 
         # Update simulation time and apply push randomization
         if self._push_enabled:
@@ -971,19 +1180,27 @@ class Simulator(RecordingMixin, ABC):
             lo = ki.dof_limits_lower.to(device=self.device, dtype=torch.float)
             hi = ki.dof_limits_upper.to(device=self.device, dtype=torch.float)
             self._reset_wrap_finite = (hi - lo).abs() < 1e6
+            self._reset_wrap_lo = lo
+            self._reset_wrap_hi = hi
             self._reset_wrap_mid = torch.where(
                 self._reset_wrap_finite, 0.5 * (lo + hi), torch.zeros_like(lo)
             )
         if not bool(self._reset_wrap_finite.any()):
             return
-        mid = self._reset_wrap_mid
+        # Only dofs that are actually outside their limits are rewritten: the
+        # wrap arithmetic is not exact in float32 (0.1 -> 0.0999999), so
+        # in-branch values must be passed through untouched.
+        lo = self._reset_wrap_lo.to(dof_pos.dtype)
+        hi = self._reset_wrap_hi.to(dof_pos.dtype)
+        mid = self._reset_wrap_mid.to(dof_pos.dtype)
+        wound = self._reset_wrap_finite & ((dof_pos < lo) | (dof_pos > hi))
+        if not bool(wound.any()):
+            return
         two_pi = 2.0 * torch.pi
         wrapped = mid + torch.remainder(
             dof_pos - mid + torch.pi, two_pi
         ) - torch.pi
-        new_states.dof_pos = torch.where(
-            self._reset_wrap_finite, wrapped, dof_pos
-        )
+        new_states.dof_pos = torch.where(wound, wrapped, dof_pos)
 
     def reset_envs(
         self,
@@ -1005,8 +1222,11 @@ class Simulator(RecordingMixin, ABC):
         self._canonicalize_reset_dof_pos(new_states)
         new_states = new_states.convert_to_sim(self.data_conversion)
 
+        self._common_actions[env_ids] = 0.0
         self._previous_actions[env_ids] = 0.0
         self._prev_prev_actions[env_ids] = 0.0
+        self._sampled_action_latency_ms[env_ids] = 0.0
+        self._action_latency_elapsed_ms[env_ids] = 0.0
         self._steps_since_reset[env_ids] = 0
         if new_object_states is not None:
             if self.scene_lib.num_objects_per_scene > 0:
@@ -1017,6 +1237,8 @@ class Simulator(RecordingMixin, ABC):
                 new_object_states = None
         self._set_simulator_env_state(new_states, new_object_states, env_ids)
         self._invalidate_state_cache()
+        if self.contacts_enabled:
+            self._contact_forces[env_ids] = 0
 
         # Reset push randomization state for reset environments
         if self._push_enabled:
@@ -1026,85 +1248,98 @@ class Simulator(RecordingMixin, ABC):
         # Reset projectiles for reset environments
         self._reset_projectiles(env_ids)
 
-    def park_envs(
+    def save_backend_state(self) -> Dict[str, torch.Tensor]:
+        """Clone backend-owned solver state needed across temporary evaluation.
+
+        Robot/object poses are saved separately by BaseEnv. Backends with
+        persistent solver state override this and restore it after reset_envs.
+        """
+        return {}
+
+    def restore_backend_state(self, state: Dict[str, torch.Tensor]) -> None:
+        """Restore solver state after the physical state has been written back."""
+        if state:
+            raise ValueError("This simulator does not support backend snapshot state")
+
+    def flush_contact_cache(self) -> None:
+        """Make the simulator forget every env's current contacts.
+
+        Called right before every env's state is written back
+        (``BaseEnv.restore_state``). The base implementation does nothing;
+        backends whose contact solver remembers contacts between steps override
+        it. See ``IsaacLabSimulator.flush_contact_cache`` for why this matters.
+        """
+        return None
+
+    def _move_all_envs_out_of_contact(
         self,
-        env_ids: torch.Tensor,
         hide_z: float = -50.0,
+        object_drop: float = 20.0,
     ) -> None:
-        """Move robot and scene objects for ``env_ids`` far below the terrain.
+        """Move every robot and scene object far below the terrain, at rest.
 
-        Used during evaluation to disable physics for envs that are not being
-        evaluated, eliminating their contribution to the PhysX broadphase pair
-        budget. Parked bodies sit well below any terrain/object AABB so no
-        broadphase pairs are generated, no narrow-phase contacts are computed,
-        and no found/lost pair churn occurs. Velocities are zeroed so the
-        parked bodies stay put.
+        A helper for ``flush_contact_cache`` overrides, which then simulate one
+        substep here and write the real state back. Robots keep their x, y and
+        rotation, so each stays in its own grid cell instead of all landing at
+        the world origin (which could exceed PhysX's broadphase limits at large
+        env counts); they go to ``z = hide_z`` in the default joint pose with
+        zero velocity. Objects keep their x, y and rotation and go to
+        ``hide_z - object_drop``, far enough below that a robot cannot touch
+        its own furniture. Every object of an env goes to that same height, so
+        two objects that overlap when seen from above (a box on a table) end up
+        inside each other, and if either is dynamic the simulator records a
+        contact between them.
 
-        Pre-eval state is restored later via ``BaseEnv.restore_state(snapshot)``,
-        which calls ``reset_envs`` over all envs with the saved snapshot.
-
-        Args:
-            env_ids: Environment IDs to park. No-op if empty/None.
-            hide_z: World z-coordinate to teleport robot roots to. Object roots
-                are placed slightly below at ``hide_z - 1.0`` so their AABBs
-                cannot overlap with the parked robot's AABB.
+        This goes through ``reset_envs``, so it also clears the action buffers
+        and reschedules pushes and projectiles; the write-back that follows
+        does the same again for every env.
         """
         from protomotions.simulator.base_simulator.simulator_state import (
             StateConversion,
         )
 
-        if env_ids is None or env_ids.numel() == 0:
-            return
-
-        n = env_ids.numel()
+        n = self.num_envs
         device = self.device
+        env_ids = torch.arange(n, device=device)
 
-        # Preserve current root xy so parked envs stay in their own grid cell
-        # (avoids stacking all parked envs at world origin, which could exceed
-        # PhysX broadphase region limits at large num_envs).
         current_root = self.get_root_state(env_ids)
-        park_root_pos = current_root.root_pos.clone()
-        park_root_pos[:, 2] = hide_z
-        park_root_rot = current_root.root_rot.clone()
-        zero_root_vel = torch.zeros((n, 3), device=device, dtype=torch.float32)
-
-        num_dofs = self.robot_config.kinematic_info.num_dofs
-        park_dof_pos = (
+        root_pos = current_root.root_pos.clone()
+        root_pos[:, 2] = hide_z
+        zero_vel = torch.zeros((n, 3), device=device, dtype=torch.float32)
+        dof_pos = (
             self.robot_config.default_dof_pos.unsqueeze(0)
             .repeat(n, 1)
             .to(device=device, dtype=torch.float32)
         )
-        park_dof_vel = torch.zeros((n, num_dofs), device=device, dtype=torch.float32)
-
-        park_state = ResetState(
-            root_pos=park_root_pos,
-            root_rot=park_root_rot,
-            root_vel=zero_root_vel,
-            root_ang_vel=zero_root_vel.clone(),
-            dof_pos=park_dof_pos,
-            dof_vel=park_dof_vel,
+        robot_state = ResetState(
+            root_pos=root_pos,
+            root_rot=current_root.root_rot.clone(),
+            root_vel=zero_vel,
+            root_ang_vel=zero_vel.clone(),
+            dof_pos=dof_pos,
+            dof_vel=torch.zeros_like(dof_pos),
             state_conversion=StateConversion.COMMON,
         )
 
-        park_object_state = None
+        object_state = None
         if self.scene_lib.num_objects_per_scene > 0:
             current_obj = self.get_object_root_state(env_ids)
-            obj_root_pos = current_obj.root_pos.clone()
-            obj_root_pos[..., 2] = hide_z - 1.0
-            obj_root_rot = current_obj.root_rot.clone()
-            m = self.scene_lib.num_objects_per_scene
+            obj_pos = current_obj.root_pos.clone()
+            obj_pos[..., 2] = hide_z - object_drop
             zero_obj_vel = torch.zeros(
-                (n, m, 3), device=device, dtype=torch.float32
+                (n, self.scene_lib.num_objects_per_scene, 3),
+                device=device,
+                dtype=torch.float32,
             )
-            park_object_state = ObjectState(
-                root_pos=obj_root_pos,
-                root_rot=obj_root_rot,
+            object_state = ObjectState(
+                root_pos=obj_pos,
+                root_rot=current_obj.root_rot.clone(),
                 root_vel=zero_obj_vel,
                 root_ang_vel=zero_obj_vel.clone(),
                 state_conversion=StateConversion.COMMON,
             )
 
-        self.reset_envs(park_state, park_object_state, env_ids)
+        self.reset_envs(robot_state, object_state, env_ids)
 
     @abstractmethod
     def _set_simulator_env_state(
@@ -1264,10 +1499,8 @@ class Simulator(RecordingMixin, ABC):
         def _build(e):
             bodies_state: RobotState = self.get_bodies_state(e)
             dof_state: RobotState = self.get_dof_state(e)
-            contact_state: RobotState = self.get_binary_body_contacts(e)
             dof_forces: torch.Tensor = self.get_dof_forces(e)
             bodies_state.merge_fields_from(dof_state)
-            bodies_state.merge_fields_from(contact_state)
             bodies_state.merge_fields_from(dof_forces)
             return bodies_state
 
@@ -1316,6 +1549,12 @@ class Simulator(RecordingMixin, ABC):
     def get_dof_forces(self, env_ids: Optional[torch.Tensor] = None) -> RobotState:
         """
         Retrieve the DOF forces from the simulator.
+
+        MuJoCo returns the robot joint slice of ``qfrc_actuator + qfrc_applied``
+        captured immediately after the final physics substep, before refreshing
+        the integrated state. It includes actuator limits and implicit PD, excludes
+        passive, contact and constraint forces, and reads zero after a reset until
+        the next step. Other backends use their own engine force readback.
 
         Args:
             env_ids (Optional[torch.Tensor]): Optional tensor of environment ids.
@@ -1393,108 +1632,33 @@ class Simulator(RecordingMixin, ABC):
         """
         raise NotImplementedError
 
-    def get_bodies_contact_buf(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> RobotState:
-        """
-        Retrieve the bodies' contact buffer.
+    @property
+    def has_complete_contact_labels(self) -> bool:
+        """Whether all-body, all-partner motion annotations can be recorded."""
+        return self.contacts_enabled and self.contact_layout.is_complete
 
-        Args:
-            env_ids (Optional[torch.Tensor]): Optional tensor of environment ids.
-
-        Returns:
-            torch.Tensor: Tensor containing contact forces for bodies in the common ordering.
-        """
-        simulator_bodies_contact_forces: RobotState = (
-            self._get_simulator_bodies_contact_buf(env_ids)
-        )
-        simulator_bodies_contact_forces = (
-            simulator_bodies_contact_forces.convert_to_common(self.data_conversion)
-        )
-        return simulator_bodies_contact_forces
-
-    def get_binary_body_contacts(
-        self, env_ids: Optional[torch.Tensor] = None, threshold: float = 0.01
-    ) -> RobotState:
-        """
-        Get binary contact flags for specified bodies.
-
-        Converts contact forces to binary contact indicators based on force magnitude.
-        This is the canonical method for computing contact states from simulator forces.
-
-        Args:
-            body_ids: Indices of bodies to get contacts for [num_bodies]
-            threshold: Force magnitude threshold in Newtons (default: 0.01)
-            env_ids: Optional environment indices to query
-
-        Returns:
-            Binary contact flags [num_envs, num_bodies] as float (0.0 or 1.0)
-        """
-        def _build(e):
-            contact_state = self.get_bodies_contact_buf(e)
-            force_magnitudes = torch.norm(
-                contact_state.rigid_body_contact_forces, dim=-1
-            )  # [num_envs, num_bodies]
-            binary_contacts = (force_magnitudes > threshold).float()
-            contact_state.rigid_body_contacts = binary_contacts
-            return contact_state.convert_to_common(self.data_conversion)
-
-        return self._cached_state(
-            ("binary_contacts", threshold), _build, env_ids
-        )
-
-    @abstractmethod
-    def _get_simulator_bodies_contact_buf(
+    def get_contact_forces(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        """Copy privileged normal forces [env, body, partner, xyz], world axes, N.
+
+        ``contact_layout`` names the selected axes. Each cell sums
+        normal_magnitude * world_normal_on_source across that pair's contact
+        points. This is a force vector, not a unit normal; opposing normals
+        within one pair can cancel. Only the last physics substep contributes,
+        not control decimation. Reset environments report zero until stepped.
+        No history, tangential friction, torque, or sensor estimate is included.
         """
-        Retrieve the raw simulator buffer of bodies' contact forces.
+        if not self.contacts_enabled:
+            raise ValueError("Contact reporting requires nonempty robot.contact_bodies")
+        if env_ids is None:
+            return self._contact_forces.clone()
+        return self._contact_forces[env_ids]
 
-        Args:
-            env_ids (Optional[torch.Tensor]): Optional tensor of environment ids.
-
-        Returns:
-            torch.Tensor: Raw bodies contact buffer.
-        """
-        raise NotImplementedError
-
-    def get_object_root_state(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> ObjectState:
-        """
-        Retrieve the root state of objects in the simulator as an RobotState.
-
-        Args:
-            env_ids (Optional[torch.Tensor]): Optional tensor of environment IDs.
-
-        Returns:
-            RobotState: The environment state corresponding to objects.
-        """
-        # No objects: return None
-        if self.scene_lib.num_objects_per_scene == 0:
-            return None
-        simulator_object_root_state: ObjectState = (
-            self._get_simulator_object_root_state(env_ids)
+    def _get_simulator_contact_forces(self) -> torch.Tensor:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement partner-resolved contact forces"
         )
-        simulator_object_root_state = simulator_object_root_state.convert_to_common(
-            self.data_conversion
-        )
-        return simulator_object_root_state
-
-    @abstractmethod
-    def _get_simulator_object_root_state(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> ObjectState:
-        """
-        Retrieve the raw simulator object root state as an RobotState.
-
-        Args:
-            env_ids (Optional[torch.Tensor]): Optional tensor of environment IDs.
-
-        Returns:
-            RobotState: The raw environment state for object roots.
-        """
-        raise NotImplementedError
 
     @property
     def show_markers(self) -> bool:
@@ -1536,35 +1700,41 @@ class Simulator(RecordingMixin, ABC):
         """
         return {}
 
-    def get_object_contact_buf(
+    def get_object_root_state(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> ObjectState:
         """
-        Retrieve object contact forces from the simulator.
+        Retrieve the root state of objects in the simulator as an RobotState.
 
         Args:
-            env_ids (Optional[torch.Tensor]): Optional tensor of environment ids.
+            env_ids (Optional[torch.Tensor]): Optional tensor of environment IDs.
 
         Returns:
-            ObjectState: Containing tensor of object contact forces.
+            RobotState: The environment state corresponding to objects.
         """
-        simulator_object_contact_forces = self._get_simulator_object_contact_buf(
-            env_ids
+        # No objects: return None
+        if self.scene_lib.num_objects_per_scene == 0:
+            return None
+        simulator_object_root_state: ObjectState = (
+            self._get_simulator_object_root_state(env_ids)
         )
-        return simulator_object_contact_forces
+        simulator_object_root_state = simulator_object_root_state.convert_to_common(
+            self.data_conversion
+        )
+        return simulator_object_root_state
 
     @abstractmethod
-    def _get_simulator_object_contact_buf(
+    def _get_simulator_object_root_state(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> ObjectState:
         """
-        Retrieve the raw object contact buffer.
+        Retrieve the raw simulator object root state as an RobotState.
 
         Args:
-            env_ids (Optional[torch.Tensor]): Optional tensor of environment ids.
+            env_ids (Optional[torch.Tensor]): Optional tensor of environment IDs.
 
         Returns:
-            ObjectState: Raw object contact forces.
+            RobotState: The raw environment state for object roots.
         """
         raise NotImplementedError
 
@@ -1635,8 +1805,10 @@ class Simulator(RecordingMixin, ABC):
         All three control modes are co-located here. Child simulators call this method
         from _physics_step() instead of branching on control_type themselves.
         """
+        actions = self._get_actions_for_physics_step()
+
         if self.control_type == ControlType.BUILT_IN_PD:
-            targets = self._common_actions
+            targets = actions
             if (
                 self._domain_randomization is not None
                 and "action_noise" in self._domain_randomization
@@ -1650,7 +1822,7 @@ class Simulator(RecordingMixin, ABC):
             self._apply_simulator_pd_targets(sim_targets)
 
         elif self.control_type == ControlType.PROPORTIONAL:
-            targets = self._common_actions
+            targets = actions
             if (
                 self._domain_randomization is not None
                 and "action_noise" in self._domain_randomization
@@ -1674,7 +1846,7 @@ class Simulator(RecordingMixin, ABC):
             self._apply_simulator_torques(sim_torques)
 
         elif self.control_type == ControlType.TORQUE:
-            torques = self._common_actions
+            torques = actions
 
             if (
                 self._domain_randomization is not None
@@ -1693,6 +1865,40 @@ class Simulator(RecordingMixin, ABC):
 
         else:
             raise NameError(f"Unknown controller type: {self.control_type}")
+
+        self._advance_action_latency()
+
+    def _get_actions_for_physics_step(self) -> torch.Tensor:
+        """Return the fractionally delayed action for one physics substep.
+
+        Hold the previous action until the sampled delay expires.  When the
+        arrival time falls inside this physics substep, use the time-average of
+        the old and new actions over the substep.  This preserves delays shorter
+        than the physics timestep without turning the full delay into a ramp.
+        """
+        if self._max_action_latency_ms == 0.0:
+            return self._common_actions
+
+        substep_ms = 1000.0 / self.config.sim.fps
+        interpolation = (
+            (
+                self._action_latency_elapsed_ms
+                + substep_ms
+                - self._sampled_action_latency_ms
+            )
+            / substep_ms
+        ).clamp_(0.0, 1.0)
+        return torch.lerp(
+            self._previous_actions,
+            self._common_actions,
+            interpolation.unsqueeze(-1),
+        )
+
+    def _advance_action_latency(self) -> None:
+        """Advance the sampled latency by one physics timestep."""
+        if self._max_action_latency_ms == 0.0:
+            return
+        self._action_latency_elapsed_ms.add_(1000.0 / self.config.sim.fps)
 
     def _process_control_properties(self) -> None:
         """
@@ -1716,28 +1922,23 @@ class Simulator(RecordingMixin, ABC):
             device=self.device,
             requires_grad=False,
         )
-        dof_effort_limits = torch.ones(
+        dof_effort_limits = torch.zeros(
             self.robot_config.number_of_actions,
             dtype=torch.float,
             device=self.device,
             requires_grad=False,
         )
 
-        # Populate from robot config
+        # Populate from robot config. The PD gains and effort limit must be set
+        # (require() raises on None rather than defaulting silently); every index
+        # is written, so the zero init above is never read.
         for dof_name in self.robot_config.kinematic_info.dof_names:
             dof_idx = self.robot_config.kinematic_info.dof_names.index(dof_name)
             dof_info = self.robot_config.control.control_info[dof_name]
 
-            # PD gains
-            assert (
-                dof_info.stiffness is not None and dof_info.damping is not None
-            ), f"PD gains must be defined for DOF {dof_name}"
-            p_gains[dof_idx] = dof_info.stiffness
-            d_gains[dof_idx] = dof_info.damping
-
-            # Effort limits
-            if dof_info.effort_limit is not None:
-                dof_effort_limits[dof_idx] = dof_info.effort_limit
+            p_gains[dof_idx] = dof_info.require("stiffness")
+            d_gains[dof_idx] = dof_info.require("damping")
+            dof_effort_limits[dof_idx] = dof_info.require("effort_limit")
 
         self._common_p_gains = p_gains
         self._common_d_gains = d_gains
@@ -1761,6 +1962,12 @@ class Simulator(RecordingMixin, ABC):
             domain_randomization_dict["friction"] = (
                 self._process_friction_domain_randomization(
                     self.config.domain_randomization.friction
+                )
+            )
+        if self.config.domain_randomization.body_mass is not None:
+            domain_randomization_dict["body_mass"] = (
+                self._process_body_mass_domain_randomization(
+                    self.config.domain_randomization.body_mass
                 )
             )
         if self.config.domain_randomization.center_of_mass is not None:
@@ -1863,6 +2070,26 @@ class Simulator(RecordingMixin, ABC):
             "restitution": restitution,
         }
         return friction_dict
+
+    def _process_body_mass_domain_randomization(
+        self, domain_randomization: BodyMassDomainRandomizationConfig
+    ) -> Dict[str, Any]:
+        """Resolve robot body selectors and sample absolute mass buckets."""
+
+        body_indices = get_matching_indices(
+            self.robot_config.kinematic_info.body_names,
+            domain_randomization.body_names,
+            domain_randomization.body_indices,
+        )
+        if not body_indices:
+            raise ValueError("body mass randomization matched no robot bodies.")
+        num_samples = min(self.num_envs, domain_randomization.num_buckets)
+        return {
+            "body_indices": body_indices,
+            "mass": domain_randomization.sample(
+                num_samples, len(body_indices), device=self.device
+            ),
+        }
 
     def _process_center_of_mass_domain_randomization(
         self, domain_randomization: CenterOfMassDomainRandomizationConfig

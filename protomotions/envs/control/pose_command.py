@@ -19,15 +19,18 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import torch
 from torch import Tensor
 
 from protomotions.envs.control.ball_chase import (
+    GoalConditioning,
     MaskedMimicGoalControl,
     MaskedMimicGoalControlConfig,
 )
+from protomotions.envs.control.task_inputs import TaskInputs
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 from protomotions.utils import rotations
 
 
@@ -64,17 +67,17 @@ class PoseTestControlConfig(MaskedMimicGoalControlConfig):
 class PoseTestControl(MaskedMimicGoalControl):
     config: PoseTestControlConfig
 
-    def __init__(self, config: PoseTestControlConfig, env):
-        super().__init__(config, env)
-        n, dev = env.num_envs, env.device
+    def __init__(self, config: PoseTestControlConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        add = self.state.add
         self._poses: Optional[list] = None
-        self._anchor_xy = torch.zeros(n, 2, device=dev)
-        self._anchor_heading = torch.zeros(n, device=dev)
+        self._anchor_xy = add("pose_test_anchor_xy", (2,), torch.float, 0.0)
+        self._anchor_heading = add("pose_test_anchor_heading", (), torch.float, 0.0)
         self._cycle_start = None
         self._reported = set()
-        self._err_sum = None
+        self._err_sum: Optional[list] = None
         self._err_n = 0
-        self._base_mask = None
+        self._pose_mask_cache: Optional[Tensor] = None
 
     # ------------------------------------------------------------------
     # Keyframes
@@ -99,9 +102,9 @@ class PoseTestControl(MaskedMimicGoalControl):
 
     def _load_poses(self) -> list:
         """Each keyframe as body poses relative to its own root and heading."""
-        lib = self.env.motion_lib
+        lib = self._world.motion_lib()
         files = [str(f) for f in lib.motion_files]
-        dev = self.env.device
+        dev = self.inputs.device
         poses = []
         self._stage_times = [(r, h) for _, r, h in self._stages()]
         for spec, _, _ in self._stages():
@@ -150,24 +153,26 @@ class PoseTestControl(MaskedMimicGoalControl):
             start += reach + hold
         return None, now, cycle, t
 
-    def step(self) -> None:
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
         if self._poses is None:
             self._poses = self._load_poses()
         stage, _, cycle, into = self._phase()
-        root = self.env.simulator.get_root_state()
-        if stage == 0 and into < self.env.dt * 1.5:
+        if stage == 0 and into < self.inputs.dt * 1.5:
             # A new cycle: the pose goes where the dog is now, facing its way.
-            self._anchor_xy = root.root_pos[:, :2].clone()
-            self._anchor_heading = rotations.calc_heading(root.root_rot, True)
-        super().step()
+            self._anchor_xy[:] = state.root_pos[:, :2]
+            self._anchor_heading[:] = rotations.calc_heading(state.root_rot, True)
+        logging = super().advance(state)
         self._score(stage, cycle, into)
+        return logging
 
     # The torso target is the anchor: stay here, face this way.
     def _target_xy(self) -> Tensor:
         return self._anchor_xy
 
     def _holding(self) -> Tensor:
-        return torch.ones(self.env.num_envs, dtype=torch.bool, device=self.env.device)
+        return torch.ones(
+            self.inputs.num_envs, dtype=torch.bool, device=self.inputs.device
+        )
 
     def _command_heading(self, root_pos: Tensor) -> Tensor:
         return self._anchor_heading
@@ -175,21 +180,22 @@ class PoseTestControl(MaskedMimicGoalControl):
     def _lead_times(self) -> Tensor:
         stage, deadline, _, _ = self._phase()
         remaining = torch.full(
-            (self.env.num_envs,), deadline - float(self._now()[0]), device=self.env.device
+            (self.inputs.num_envs,), deadline - float(self._now()[0]),
+            device=self.inputs.device,
         ).clamp(self.config.min_horizon_sec, self.config.max_horizon_sec)
         return remaining.unsqueeze(-1) * self._fractions().unsqueeze(0)
 
     def _pose_mask(self) -> Tensor:
-        if getattr(self, "_pose_mask_cache", None) is not None:
+        if self._pose_mask_cache is not None:
             return self._pose_mask_cache
-        n = self.env.num_envs
+        n = self.inputs.num_envs
         steps = self.config.num_masked_future_steps
         k = self.num_conditionable_bodies
-        mask = torch.zeros(n, steps, k, 2, dtype=torch.bool, device=self.env.device)
+        mask = torch.zeros(n, steps, k, 2, dtype=torch.bool, device=self.inputs.device)
         if self.config.bodies is None:
             mask[:] = True
         else:
-            names = list(self.env.robot_config.kinematic_info.body_names)
+            names = list(self.inputs.robot.kinematic_info.body_names)
             wanted = {names.index(b) for b in self.config.bodies} | {self._root_body_id}
             cond = self.conditionable_body_ids.tolist()
             for body in wanted:
@@ -205,42 +211,47 @@ class PoseTestControl(MaskedMimicGoalControl):
             # Orientation of the trunk only, not where it is.
             root = self.conditionable_body_ids.tolist().index(self._root_body_id)
             mask[:, :, root, 0] = False
-        self._pose_mask_cache = mask.view(n, -1)
+        self._pose_mask_cache = self.state.constant("pose_test_mask", mask.view(n, -1))
         return self._pose_mask_cache
 
     def _world_pose(self, pose):
         """The keyframe placed at each env's anchor: [N, B, 3], [N, B, 4]."""
-        n, dev = self.env.num_envs, self.env.device
+        n, dev = self.inputs.num_envs, self.inputs.device
         b = pose["pos"].shape[0]
         spin = rotations.quat_from_angle_axis(self._anchor_heading, _up(n, dev), True)
         spin_b = spin.unsqueeze(1).expand(n, b, 4).reshape(-1, 4)
         pos = rotations.quat_rotate(spin_b, pose["pos"].unsqueeze(0).expand(n, b, 3).reshape(-1, 3), True)
         pos = pos.view(n, b, 3)
         pos[..., :2] += self._anchor_xy.unsqueeze(1)
-        ground = self.env.terrain.get_ground_heights(self._anchor_xy).view(n, 1)
+        ground = self.inputs.ground_height(self._anchor_xy).view(n, 1)
         pos[..., 2] += ground
         rot = rotations.quat_mul(spin_b, pose["rot"].unsqueeze(0).expand(n, b, 4).reshape(-1, 4), True)
         return pos, rot.view(n, b, 4)
 
-    def populate_context(self, ctx) -> None:
+    def _drive(self, mm: GoalConditioning) -> GoalConditioning:
+        """The keyframe of the current stage, on the chosen bodies; the base
+        layout (trunk only, "stay here") while resting."""
         # The env builds its first observations before the first step.
         if self._poses is None:
             self._poses = self._load_poses()
         stage, _, _, _ = self._phase()
-        if self._base_mask is None:
-            self._base_mask = self.masked_mimic_target_bodies_masks.clone()
         if stage is None:
-            self.masked_mimic_target_bodies_masks[:] = self._base_mask
-            super().populate_context(ctx)
-            return
+            mm.target_bodies_masks = self._base_bodies_row.unsqueeze(0).expand(
+                self.inputs.num_envs, -1
+            ).clone()
+            self._remember(mm)
+            return mm
         # The chosen bodies (default: all), position and rotation, at every
         # future step.
-        self.masked_mimic_target_bodies_masks[:] = self._pose_mask()
-        super().populate_context(ctx)
+        mm.target_bodies_masks = self._pose_mask().clone()
         pos, rot = self._world_pose(self._poses[stage])
         steps = self.config.num_masked_future_steps
-        ctx.masked_mimic.ref_pos = pos.unsqueeze(1).expand(-1, steps, -1, -1).contiguous()
-        ctx.masked_mimic.ref_rot = rot.unsqueeze(1).expand(-1, steps, -1, -1).contiguous()
+        mm.ref_pos = pos.unsqueeze(1).expand(-1, steps, -1, -1).contiguous()
+        mm.ref_rot = rot.unsqueeze(1).expand(-1, steps, -1, -1).contiguous()
+        # The keyframe IS this demonstrator's conditioning (what a recorder
+        # would label with), not a driver's override of it.
+        self._remember(mm)
+        return mm
 
     # ------------------------------------------------------------------
 
@@ -251,14 +262,16 @@ class PoseTestControl(MaskedMimicGoalControl):
         reach, hold = self._stage_times[stage]
         if hold <= 0 or into < reach:
             return
-        bodies = self.env.simulator.get_bodies_state()
+        body_pos = self._body_pos
         target, _ = self._world_pose(self._poses[stage])
-        err = torch.linalg.norm(bodies.rigid_body_pos - target, dim=-1)  # [N, B]
-        self._err_sum = err.mean(0) if self._err_sum is None else self._err_sum + err.mean(0)
+        err = torch.linalg.norm(body_pos - target, dim=-1).mean(0).tolist()  # [B]
+        self._err_sum = (
+            err if self._err_sum is None else [a + b for a, b in zip(self._err_sum, err)]
+        )
         self._err_n += 1
         stage_end = reach + hold
         key = (cycle, stage)
-        if into < stage_end - self.env.dt * 1.5 or key in self._reported:
+        if into < stage_end - self.inputs.dt * 1.5 or key in self._reported:
             return
         self._reported.add(key)
         dump = __import__("os").environ.get("PROTOMOTIONS_POSE_DUMP")
@@ -268,20 +281,21 @@ class PoseTestControl(MaskedMimicGoalControl):
             with open(dump, "a") as f:
                 f.write(json.dumps({
                     "cycle": cycle, "spec": self._poses[stage]["spec"],
-                    "achieved": bodies.rigid_body_pos[0].tolist(),
+                    "achieved": body_pos[0].tolist(),
                     "target": target[0].tolist(),
                     "root_xy": self._anchor_xy[0].tolist(),
                     "heading": float(self._anchor_heading[0]),
                 }) + "\n")
-        mean = self._err_sum / max(self._err_n, 1)
+        mean = torch.tensor(self._err_sum) / max(self._err_n, 1)
         self._err_sum, self._err_n = None, 0
-        names = list(self.env.robot_config.kinematic_info.body_names)
-        root = self.env.simulator.get_root_state()
-        fwd = rotations.quat_rotate(root.root_rot[:1], torch.tensor([[1.0, 0.0, 0.0]], device=self.env.device), True)[0]
+        names = list(self.inputs.robot.kinematic_info.body_names)
+        dev = self.inputs.device
+        root_pos, root_rot = self._root_pos, self._root_rot
+        fwd = rotations.quat_rotate(root_rot[:1], torch.tensor([[1.0, 0.0, 0.0]], device=dev), True)[0]
         pitch = math.degrees(math.atan2(float(fwd[2]), float(torch.linalg.norm(fwd[:2]))))
-        left = rotations.quat_rotate(root.root_rot[:1], torch.tensor([[0.0, 1.0, 0.0]], device=self.env.device), True)[0]
+        left = rotations.quat_rotate(root_rot[:1], torch.tensor([[0.0, 1.0, 0.0]], device=dev), True)[0]
         roll = math.degrees(math.asin(max(-1.0, min(1.0, float(left[2])))))
-        z = bodies.rigid_body_pos[0, :, 2]
+        z = body_pos[0, :, 2]
         feet = "  ".join(f"{n[:2]} {float(z[names.index(n)]):.2f}"
                          for n in ("FL_foot", "FR_foot", "RL_foot", "RR_foot") if n in names)
         worst = sorted(zip(mean.tolist(), names), reverse=True)[:3]
@@ -289,7 +303,7 @@ class PoseTestControl(MaskedMimicGoalControl):
             f"[pose-test] cycle {cycle} {self._poses[stage]['spec']}: mean body error "
             f"{float(mean.mean()) * 100:.1f} cm (worst: "
             + ", ".join(f"{n} {e * 100:.0f} cm" for e, n in worst)
-            + f"); trunk {float(root.root_pos[0, 2]):.2f} m, roll {roll:+.0f}, nose-up {pitch:+.0f} deg "
+            + f"); trunk {float(root_pos[0, 2]):.2f} m, roll {roll:+.0f}, nose-up {pitch:+.0f} deg "
             f"(keyframe {self._poses[stage]['pitch']:+.0f}); feet z {feet}",
             flush=True,
         )

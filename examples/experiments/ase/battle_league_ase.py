@@ -110,20 +110,30 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         default_battle_reward_components,
     )
     from protomotions.envs.battle.robot_tables import battle_table_kwargs
-    from protomotions.envs.component_factories import (
-        historical_max_coords_obs_factory,
-        max_coords_obs_factory,
-    )
+    from protomotions.envs.mdp_component import MdpComponent
     from protomotions.envs.motion_manager.config import MimicMotionManagerConfig
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
+    )
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_max_coords_from_state,
+    )
 
     observation_components = {
         # Self-state for the policy (ASE-style local obs).
-        "max_coords_obs": max_coords_obs_factory(
-            local_obs=True, root_height_obs=True, observe_contacts=False
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations,
+            local_obs=True,
+            root_height_obs=True,
+            observe_contacts=False,
         ),
-        # Discriminator window (StateHistoryBuffer).
-        "historical_max_coords_obs": historical_max_coords_obs_factory(
-            local_obs=True, root_height_obs=True, observe_contacts=False
+        # Discriminator window (the state history, HISTORY_STEPS deep).
+        "historical_max_coords_obs": MdpComponent.from_kernel(
+            compute_historical_max_coords_from_state,
+            local_obs=True,
+            root_height_obs=True,
+            observe_contacts=False,
+            history_steps=HISTORY_STEPS,
         ),
         # Opponent/fight state.
         "task_obs": battle_task_obs_factory(),
@@ -157,7 +167,6 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
 
     cfg = EnvConfig(
         ref_contact_smooth_window=7,
-        num_state_history_steps=HISTORY_STEPS,
         max_episode_length=750,  # 15 s at 50 Hz, same round length as GPC league
         reset_grace_period=5,
         ref_respawn_offset=0.05,
@@ -195,7 +204,9 @@ def agent_config(
     from protomotions.agents.league.ase_agent import LeagueASEAgentConfig
     from protomotions.agents.ppo.config import PPOActorConfig
     from protomotions.envs.mdp_component import MdpComponent
-    from protomotions.envs.obs import compute_historical_max_coords_from_motion_lib
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_max_coords_from_motion_lib,
+    )
 
     ase_parameters = ASEParametersConfig(
         conditional_discriminator=False,
@@ -398,11 +409,6 @@ def agent_config(
 
     return LeagueASEAgentConfig(
         model=ASEModelConfig(
-            in_keys=["max_coords_obs", "historical_max_coords_obs", "task_obs", "latents"],
-            out_keys=[
-                "action", "mean_action", "neglogp", "value",
-                "disc_logits", "mi_enc_output", "disc_value", "mi_value",
-            ],
             actor=actor_config,
             critic=critic_config,
             discriminator=discriminator_encoder_config,
@@ -439,17 +445,9 @@ def agent_config(
     )
 
 
-def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
     # Exhibition-style viewing: one long match, viewer on (same as GPC league).
+    env_cfg = configs.env
     env_cfg.max_episode_length = 100000
     env_cfg.motion_manager.resample_on_reset = True
     env_cfg.motion_manager.init_start_prob = 1.0

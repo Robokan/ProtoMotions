@@ -22,7 +22,7 @@ Usage (experiment file)::
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 
 # Patterns for strike-surface discovery on arbitrary humanoid skeletons.

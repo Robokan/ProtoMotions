@@ -19,6 +19,12 @@ _ACTUATOR_PARAM_FIELDS = (
 )
 
 
+# None on these means "keep the asset's value": the DOF is left out of the
+# actuator config, and Isaac Lab reads the MJCF/USD value. The fork's creatures
+# (raptor, tiger, utahraptor, t800, dog_v2) leave armature unset on purpose.
+_ASSET_OWNED = {"friction", "armature"}
+
+
 @dataclass(frozen=True)
 class SingleActuatorSpec:
     name: str
@@ -84,13 +90,19 @@ def single_actuator_params_by_joint(
                 re.escape(dof_name): 0.0 for dof_name in control_info_by_dof
             }
             continue
-        values = {
-            re.escape(dof_name): getattr(control_info, control_key)
+        if control_key in _ASSET_OWNED:
+            values = {
+                re.escape(dof_name): getattr(control_info, control_key)
+                for dof_name, control_info in control_info_by_dof.items()
+                if getattr(control_info, control_key) is not None
+            }
+            if values:
+                params[config_key] = values
+            continue
+        params[config_key] = {
+            re.escape(dof_name): control_info.require(control_key)
             for dof_name, control_info in control_info_by_dof.items()
-            if getattr(control_info, control_key) is not None
         }
-        if values:
-            params[config_key] = values
     return SingleActuatorSpec(
         name="actuator_group_0",
         joint_names_expr=joint_names_expr,
@@ -120,14 +132,15 @@ def resolve_actuator_specs_for_control_type(
     for index, (dof_name, control_info) in enumerate(control_info_by_dof.items()):
         params = {}
         for config_key, control_key in _ACTUATOR_PARAM_FIELDS:
-            value = getattr(control_info, control_key)
-            if zero_stiffness_and_damping and config_key in {
-                "stiffness",
-                "damping",
-            }:
-                value = 0.0
-            if value is not None:
-                params[config_key] = value
+            if control_key in _ASSET_OWNED:
+                value = getattr(control_info, control_key)
+                if value is not None:
+                    params[config_key] = value
+                continue
+            if zero_stiffness_and_damping and config_key in {"stiffness", "damping"}:
+                params[config_key] = 0.0
+            else:
+                params[config_key] = control_info.require(control_key)
         specs.append(
             SingleActuatorSpec(
                 name=f"actuator_group_{index}",

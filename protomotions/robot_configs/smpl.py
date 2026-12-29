@@ -13,15 +13,16 @@ from protomotions.simulator.isaaclab.config import (
     IsaacLabSimParams,
     IsaacLabPhysXParams,
 )
-from protomotions.simulator.genesis.config import GenesisSimParams
-from protomotions.simulator.newton.config import NewtonSimParams
+from protomotions.simulator.mujoco.config import MujocoSimParams
 from protomotions.components.pose_lib import ControlInfo
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 
 @dataclass
 class SmplRobotConfig(RobotConfig):
+    semantic_forward_axis_xy: Tuple[float, float] = (1.0, 0.0)
+
     trackable_bodies_subset: List[str] = field(
         default_factory=lambda: [
             "Pelvis",
@@ -51,8 +52,6 @@ class SmplRobotConfig(RobotConfig):
     asset: RobotAssetConfig = field(
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/smpl_humanoid.xml",
-            usd_asset_file_name="usd/smpl_humanoid.usda",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/bodies/",
             max_linear_velocity=1000.0,
             max_angular_velocity=1000.0,
             angular_damping=0.0,
@@ -98,30 +97,24 @@ class SmplRobotConfig(RobotConfig):
         )
     )
 
+    control_hz: int = 30
+    # Each passed block replaces (not merges with) the humanoid template for its
+    # backend, so fields it omits are class defaults, not the humanoid tuning;
+    # newton falls back to the humanoid default (120 fps). implicitfast treats
+    # the PD damping implicitly (Euler only does that for joint damping), which
+    # keeps stiff gains on light links stable.
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
-            isaacgym=IsaacGymSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
+        default_factory=lambda: SimulatorParams.humanoid(
+            30,
+            isaacgym=IsaacGymSimParams(fps=60),
             isaaclab=IsaacLabSimParams(
                 fps=120,
-                decimation=4,
                 physx=IsaacLabPhysXParams(
                     num_position_iterations=4,
                     num_velocity_iterations=4,
                     max_depenetration_velocity=1,
                 ),
             ),
-            genesis=GenesisSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
-            newton=NewtonSimParams(
-                fps=120,
-                decimation=4,
-            ),
+            mujoco=MujocoSimParams(fps=960, integrator="implicitfast"),
         )
     )

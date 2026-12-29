@@ -142,19 +142,30 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         battle_task_obs_factory,
         default_battle_reward_components,
     )
-    from protomotions.envs.component_factories import (
-        max_coords_obs_factory,
-        nearest_surface_obs_factory,
-        previous_actions_factory,
-    )
+    from protomotions.envs.mdp_component import MdpComponent
     from protomotions.envs.motion_manager.config import MimicMotionManagerConfig
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
+    )
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_actions_from_state,
+    )
+    from protomotions.envs.obs.nearest_surface_obs import (
+        compute_nearest_surface_vectors,
+    )
 
     observation_components = {
-        "max_coords_obs": max_coords_obs_factory(),
-        "previous_actions": previous_actions_factory(),
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations
+        ),
+        "previous_actions": MdpComponent.from_kernel(
+            compute_historical_actions_from_state, history_steps=1
+        ),
         "task_obs": battle_task_obs_factory(),
-        "nearest_surface": nearest_surface_obs_factory(
-            **nearest_surface_obs_params(robot_cfg),
+        # Battles never load scene objects: the terrain is the only surface.
+        "nearest_surface": MdpComponent.from_kernel(
+            compute_nearest_surface_vectors,
+            **nearest_surface_obs_params(robot_cfg, with_objects=False),
         ),
     }
 
@@ -162,7 +173,6 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
 
     cfg = EnvConfig(
         ref_contact_smooth_window=7,
-        num_state_history_steps=1,
         max_episode_length=750,  # 15 s at 50 Hz (IsaacLabASE round length)
         reset_grace_period=5,
         ref_respawn_offset=0.05,
@@ -285,17 +295,9 @@ def agent_config(
     )
 
 
-def apply_inference_overrides(
-    robot_cfg,
-    simulator_cfg,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args,
-):
+def apply_inference_overrides(configs, args) -> None:
     # Exhibition-style viewing: one long match, viewer on.
+    env_cfg = configs.env
     env_cfg.max_episode_length = 100000
     env_cfg.motion_manager.resample_on_reset = True
     env_cfg.motion_manager.init_start_prob = 1.0

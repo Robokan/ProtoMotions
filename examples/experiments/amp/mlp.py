@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 from protomotions.agents.amp.config import AMPAgentConfig
+from protomotions.utils.experiment_configs import ExperimentConfigs
 import argparse
 
 
 # Dilated history steps for temporal context (used by actor and discriminator)
 HISTORY_STEPS = [1, 2, 3, 4, 8, 16, 32]
+
+# Height (m above ground) under which a forbidden body touching the terrain
+# ends the episode (see _fall_termination).
+FALL_TERMINATION_HEIGHT = 0.25
 
 
 def terrain_config(args: argparse.Namespace):
@@ -23,7 +27,7 @@ def scene_lib_config(args: argparse.Namespace):
     """Build scene library configuration."""
     from protomotions.components.scene_lib import SceneLibConfig
 
-    scene_file = args.scenes_file if hasattr(args, "scenes_file") else None
+    scene_file = args.scenes_file
     return SceneLibConfig(scene_file=scene_file)
 
 
@@ -61,25 +65,94 @@ def _disc_body_ids(robot_cfg: RobotConfig):
     # walker to plant its fingertips for free support.
     return sorted({0} | {names.index(b) for b in subset})
 
+
+def _fall_bodies(robot_cfg: RobotConfig):
+    """Bodies whose terrain contact counts as a fall (names, kinematic ids).
+
+    Every body not in ``robot.non_termination_contact_bodies``. With the
+    default ``"all"`` the list is empty and no fall rule is added -- the same
+    as the old ``fall_termination_factory``, which masked out every allowed
+    body and so could never fire on such a robot.
+    """
+    from protomotions.envs.control.target_control import fall_bodies
+
+    return fall_bodies(robot_cfg)
+
+
+def _fall_enabled(args: argparse.Namespace) -> bool:
+    return not getattr(args, "no_fall_termination", False)
+
+
+def _fall_termination(robot_cfg: RobotConfig, termination_height: float):
+    """Contact + height fall rule, or None when the robot has no forbidden body."""
+    from protomotions.envs.mdp_component import MdpComponent
+    from protomotions.envs.terminations.base import named_contact_fall_termination
+    from protomotions.envs.terminations.rule import TerminationRule
+
+    body_names, body_ids = _fall_bodies(robot_cfg)
+    if not body_names:
+        return None
+    return TerminationRule(
+        MdpComponent.from_kernel(
+            named_contact_fall_termination,
+            body_ids=body_ids,
+            body_names=body_names,
+            partner_names=["terrain"],
+            termination_height=termination_height,
+            required_keys={
+                "contact_body_index": body_names,
+                "contact_partner_index": ["terrain"],
+            },
+        )
+    )
+
+
+def configure_robot_and_simulator(robot_cfg: RobotConfig, simulator_cfg, args):
+    """Report contacts for the fall bodies when the fall termination is on.
+
+    The fall check reads the compact contact matrix, which only carries the
+    robot's ``contact_bodies`` rows; the forbidden bodies are appended to that
+    list (the policy does not observe contacts, so its inputs are unchanged).
+    """
+    if not _fall_enabled(args):
+        return
+    body_names, _ = _fall_bodies(robot_cfg)
+    if not body_names:
+        return
+    current = robot_cfg.contact_bodies
+    if current == "all":
+        return
+    merged = list(current or [])
+    merged += [b for b in body_names if b not in merged]
+    partners = robot_cfg.contact_partners
+    if partners != "all" and "terrain" not in (partners or []):
+        partners = list(partners or []) + ["terrain"]
+    robot_cfg.update_fields(contact_bodies=merged, contact_partners=partners)
+
+
 def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     """Build environment configuration (training defaults).
-    
-    Uses MdpComponent-based component configuration with explicit context bindings:
-        MdpComponent(compute_func=compute_fn, dynamic_vars={...}, static_params={...})
+
+    Binds the observation, reward and termination kernels with
+    ``MdpComponent.from_kernel``.
     """
-    from protomotions.envs.component_factories import (
-        max_coords_obs_factory,
-        historical_max_coords_obs_factory,
-        pow_efficiency_bonus_factory,
-        fall_termination_factory,
+    from protomotions.envs.mdp_component import MdpComponent
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
     )
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_max_coords_from_state,
+    )
+    from protomotions.envs.rewards.meta import RewardMeta
+    from protomotions.envs.rewards.regularization import compute_pow_efficiency_bonus
     from protomotions.envs.motion_manager.config import MotionManagerConfig
     from protomotions.envs.action import make_pd_action_config
 
     # Observation components configuration
     observation_components = {
         # Humanoid self-observations (current state)
-        "max_coords_obs": max_coords_obs_factory(
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations,
             local_obs=True,
             root_height_obs=True,
             observe_contacts=False,
@@ -93,7 +166,8 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         # ~0.93 and style reward collapsed while the policy learned nothing
         # about walking. The POLICY still senses every body (max_coords_obs
         # above is untouched), so toes still inform balance.
-        "historical_max_coords_obs": historical_max_coords_obs_factory(
+        "historical_max_coords_obs": MdpComponent.from_kernel(
+            compute_historical_max_coords_from_state,
             local_obs=True,
             root_height_obs=True,
             observe_contacts=False,
@@ -102,7 +176,7 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         ),
     }
 
-    # Mechanical power penalty (|τ·q̇|): nudges get-ups / thrashing toward
+    # Mechanical power shaping (|tau.qd|): nudges get-ups / thrashing toward
     # cheaper motions. Needs a non-zero agent task_reward_w to affect PPO.
     reward_components = {
         # BONUS form, not penalty: the additive penalty made net per-step
@@ -111,28 +185,36 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         # Kept at all (unlike pure AMP) because raptor-family references are
         # keyframed animation, not mocap -- energy plausibility is not
         # embedded in the imitation target. coef*exp(-P/10kW); 10kW ~ the
-        # measured mean |tau.qd| of the walk run.
-        "pow_rew": pow_efficiency_bonus_factory(coef=0.02, power_scale=10000.0),
+        # measured mean |tau.qd| of the walk run. coef is the scale, so the
+        # meta weight is 1.0.
+        "pow_rew": MdpComponent.from_kernel(
+            compute_pow_efficiency_bonus,
+            meta=RewardMeta(weight=1.0),
+            coef=0.02,
+            power_scale=10000.0,
+        ),
     }
+
+    # Fall termination: falling ends the episode, and since every
+    # per-step reward is >= 0, ending early strictly loses -- AMP's
+    # survival economics over real 300-step horizons. PER-RUN KNOB
+    # (Eric): height+contact termination is only valid for UPRIGHT
+    # corpora; a tumbling/rolling reference puts the torso on the floor
+    # deliberately and this would execute it mid-roll. For those runs
+    # pass --no-fall-termination and let the disc kill (which
+    # scores rolls as in-reference) be the early guard.
+    termination_components = {}
+    if _fall_enabled(args):
+        fall = _fall_termination(robot_cfg, FALL_TERMINATION_HEIGHT)
+        if fall is not None:
+            termination_components["fall"] = fall
 
     env_config: EnvConfig = EnvConfig(
         max_episode_length=300,  # Training default (eval override applied automatically)
-        num_state_history_steps=max(HISTORY_STEPS),  # Store enough history for max dilation
         observation_components=observation_components,
         reward_components=reward_components,
+        termination_components=termination_components,
         action_config=make_pd_action_config(robot_cfg),
-        # Fall termination: falling ends the episode, and since every
-        # per-step reward is >= 0, ending early strictly loses -- AMP's
-        # survival economics over real 300-step horizons. PER-RUN KNOB
-        # (Eric): height+contact termination is only valid for UPRIGHT
-        # corpora; a tumbling/rolling reference puts the torso on the floor
-        # deliberately and this would execute it mid-roll. For those runs
-        # pass --no-fall-termination and let the disc kill (which
-        # scores rolls as in-reference) be the early guard.
-        termination_components=(
-            {} if getattr(args, "no_fall_termination", False) else
-            {"fall": fall_termination_factory(termination_height=0.25)}
-        ),
         motion_manager=MotionManagerConfig(
             init_start_prob=0.5  # Bias agent to start at the beginning of the motion to prevent getting stuck in a local-minima (standing still).
         ),
@@ -152,7 +234,7 @@ def agent_config(
         DiscriminatorConfig,
         AMPParametersConfig,
     )
-    from protomotions.envs.obs import compute_historical_max_coords_from_motion_lib
+    from protomotions.envs.obs.humanoid_historical import compute_historical_max_coords_from_motion_lib
 
     actor_config = PPOActorConfig(
         num_out=robot_config.kinematic_info.num_dofs,
@@ -160,7 +242,6 @@ def agent_config(
         in_keys=["max_coords_obs", "historical_max_coords_obs"],
         mu_key="actor_trunk_out",
         mu_model=MLPWithConcatConfig(
-            in_keys=["max_coords_obs", "historical_max_coords_obs"],
             out_keys=["actor_trunk_out"],
             normalize_obs=True,
             norm_clamp_value=5,
@@ -223,20 +304,22 @@ def agent_config(
     # Reference observation components for discriminator expert data
     # Agent injects motion_lib/motion_ids/motion_times/dt at runtime (not in EnvContext)
     from protomotions.envs.mdp_component import MdpComponent
-    
+
     reference_obs_components = {
         "historical_max_coords_obs": MdpComponent(
             compute_func=compute_historical_max_coords_from_motion_lib,
             dynamic_vars={},  # All parameters injected by agent
-            static_params={"history_steps": HISTORY_STEPS,
-                           "body_ids": _disc_body_ids(robot_config)},
+            static_params={
+                "history_steps": HISTORY_STEPS,
+                # must match the agent-side restriction above, or the
+                # discriminator compares different-length vectors
+                "body_ids": _disc_body_ids(robot_config),
+            },
         ),
     }
 
     agent_config: AMPAgentConfig = AMPAgentConfig(
         model=AMPModelConfig(
-            in_keys=["max_coords_obs", "historical_max_coords_obs"],
-            out_keys=["action", "mean_action", "neglogp", "value", "disc_logits", "disc_value"],
             actor=actor_config,
             critic=critic_config,
             discriminator=discriminator_config,
@@ -297,33 +380,21 @@ def agent_config(
 
 
 def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
-    """Apply evaluation-specific overrides."""
-    # For AMP: disable discriminator reward during evaluation
-    if agent_cfg is not None and hasattr(agent_cfg, "amp_parameters"):
-        agent_cfg.amp_parameters.discriminator_reward_threshold = 0.0
+    configs: ExperimentConfigs, args: argparse.Namespace
+) -> None:
+    """Nothing beyond the framework's inference defaults.
 
-    if env_cfg is not None:
-        # Keep the training horizon when --amp-disc-term is on so timeouts
-        # still reset envs in the viewer (disc kills alone are not enough).
-        if hasattr(env_cfg, "max_episode_length") and not getattr(
-            args, "amp_disc_term", False
-        ):
-            env_cfg.max_episode_length = 1000000
-        # Reset-on-R behaves exactly like a TRAINING reset (per Eric): no
-        # init_start_prob override here, so the frozen training config's value
-        # flows through -- hybrid 0.5 for standard AMP runs, or whatever the
-        # run was launched with. The old hardcoded 1.0 restarted every env at
-        # its clip's FIRST frame, a standstill whenever the clip begins in
-        # one, which read as "no forward momentum, is velocity even working".
+    The discriminator-reward threshold (zeroed) and the episode length (lifted,
+    or restored to the training horizon under --amp-disc-term so timeouts still
+    reset envs in the viewer) are framework inference defaults now.
+
+    Reset-on-R behaves exactly like a TRAINING reset (per Eric): no
+    init_start_prob override here, so the frozen training config's value
+    flows through -- hybrid 0.5 for standard AMP runs, or whatever the
+    run was launched with. Upstream's hardcoded 1.0 restarts every env at
+    its clip's FIRST frame, a standstill whenever the clip begins in
+    one, which read as "no forward momentum, is velocity even working".
+    """
 
 
 def additional_experiment_arguments(parser):

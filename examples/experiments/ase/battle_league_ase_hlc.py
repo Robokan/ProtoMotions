@@ -159,9 +159,7 @@ def configure_robot_and_simulator(
 
 
 def _multi_robot_action_config(robot_cfg, args: argparse.Namespace):
-    from protomotions.envs.action.action_functions import (
-        make_multi_robot_pd_action_config,
-    )
+    from protomotions.envs.action.config import make_multi_robot_pd_action_config
 
     return make_multi_robot_pd_action_config(
         robot_cfg, _opponent_robot_config(args), num_envs=args.num_envs
@@ -198,25 +196,36 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         default_battle_reward_components,
     )
     from protomotions.envs.battle.robot_tables import battle_table_kwargs
-    from protomotions.envs.component_factories import (
-        historical_max_coords_obs_factory,
-        max_coords_obs_factory,
-    )
+    from protomotions.envs.mdp_component import MdpComponent
     from protomotions.envs.motion_manager.config import MimicMotionManagerConfig
+    from protomotions.envs.obs.humanoid import (
+        compute_humanoid_max_coords_observations,
+        compute_humanoid_reduced_coords_observations,
+    )
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_max_coords_from_state,
+    )
 
     observation_components = {
         # Self-state: MUST match the LLC pretrain's max_coords_obs settings
         # (ase/mlp.py: local_obs, root_height, no contacts) — the frozen LLC
         # consumes this observation verbatim.
-        "max_coords_obs": max_coords_obs_factory(
-            local_obs=True, root_height_obs=True, observe_contacts=False
+        "max_coords_obs": MdpComponent.from_kernel(
+            compute_humanoid_max_coords_observations,
+            local_obs=True,
+            root_height_obs=True,
+            observe_contacts=False,
         ),
         # Opponent/fight state for the HLC.
         "task_obs": battle_task_obs_factory(),
         # Motion-history window for the FROZEN pretrain discriminator (style
         # anchor only — no discriminator training in stage 2).
-        "historical_max_coords_obs": historical_max_coords_obs_factory(
-            local_obs=True, root_height_obs=True, observe_contacts=False
+        "historical_max_coords_obs": MdpComponent.from_kernel(
+            compute_historical_max_coords_from_state,
+            local_obs=True,
+            root_height_obs=True,
+            observe_contacts=False,
+            history_steps=HISTORY_STEPS,
         ),
     }
 
@@ -225,10 +234,10 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     # exactly (ase/mlp.py deployable path: no root height, no root vel) or
     # the frozen actor's input distribution shifts. Additive for older
     # privileged LLCs, which simply ignore the extra key.
-    from protomotions.envs.component_factories import reduced_coords_obs_factory
-
-    observation_components["reduced_coords_obs"] = reduced_coords_obs_factory(
-        root_height_obs=False, root_vel_obs=False
+    observation_components["reduced_coords_obs"] = MdpComponent.from_kernel(
+        compute_humanoid_reduced_coords_observations,
+        root_height_obs=False,
+        root_vel_obs=False,
     )
 
     dense = getattr(args, "dense_reward_scale", 1.0)
@@ -265,7 +274,6 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
 
     cfg = EnvConfig(
         ref_contact_smooth_window=7,
-        num_state_history_steps=HISTORY_STEPS,
         max_episode_length=750,  # 15 s at 50 Hz, same round length as GPC league
         reset_grace_period=5,
         ref_respawn_offset=0.05,
@@ -290,6 +298,10 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
 def agent_config(
     robot_config: RobotConfig, env_config: EnvConfig, args: argparse.Namespace
 ):
+    if not getattr(args, "llc_checkpoint", None):
+        # The CLI requires it; a programmatic build without it would only
+        # fail later, at bundle save (checkpoint_path None).
+        raise ValueError("battle_league_ase_hlc needs --llc-checkpoint (the frozen LLC)")
     from protomotions.agents.base_agent.config import OptimizerConfig
     from protomotions.agents.common.config import (
         MLPLayerConfig,
@@ -405,7 +417,6 @@ def agent_config(
             _opponent_robot_config(args) if _arena_body(args) else None
         ),
         model=PPOModelConfig(
-            in_keys=hlc_in_keys,
             actor=actor_config,
             critic=critic_config,
             actor_optimizer=OptimizerConfig(_target_="torch.optim.Adam", lr=2e-5),
@@ -450,17 +461,9 @@ def agent_config(
     )
 
 
-def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
     # Exhibition-style viewing: one long match, viewer on (same as GPC league).
+    env_cfg = configs.env
     env_cfg.max_episode_length = 100000
     env_cfg.motion_manager.resample_on_reset = True
     env_cfg.motion_manager.init_start_prob = 1.0

@@ -419,10 +419,15 @@ def test_default_reward_set_is_simple_kickboxing():
     assert "battle_hit" in components
     assert "battle_strike_diversity" in components
     assert "battle_range" not in components, "approach shaping was dropped"
-    # Annealing zeroes every dense term but never the win signal
+    # Weights are RewardMeta metadata, not kernel parameters
+    assert components["battle_hit"].meta.weight == pytest.approx(30.0)
+    assert "weight" not in components["battle_hit"].static_params
+    # Annealing zeroes every dense term but never the win signal; a zero
+    # weight is a deleted term (RewardMeta refuses weight 0)
     annealed = default_battle_reward_components(dense_scale=0.0)
-    assert annealed["battle_win"].static_params["weight"] > 0
-    assert annealed["battle_hit"].static_params["weight"] == 0
+    assert annealed["battle_win"].meta.weight > 0
+    assert "battle_hit" not in annealed
+    assert set(annealed) == {"battle_win"}
 
 
 def test_facing_default_axis_is_soma_minus_y():

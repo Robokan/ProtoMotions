@@ -67,18 +67,18 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from protomotions.envs.context_views import EnvContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
+from protomotions.envs.control.chase_world import ChaseWorld, ground_heights_of
+from protomotions.envs.control.task_inputs import TaskInputs
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 from protomotions.utils import rotations
 
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
 
 
 _CODEBASE_VERSION = "v2.1"
@@ -98,15 +98,19 @@ MASKED_TARGET_FIELDS = ("x", "y", "z", "fwd_x", "fwd_y", "fwd_z", "up_x", "up_y"
 
 def masked_target_names(goal) -> List[str]:
     """Column names of masked_targets for this robot, in order."""
-    names = list(goal.env.robot_config.kinematic_info.body_names)
+    names = list(goal.inputs.robot.kinematic_info.body_names)
     bodies = [names[b] for b in goal.conditionable_body_ids.tolist()]
     cols = [f"{body}_{f}" for body in bodies for f in MASKED_TARGET_FIELDS]
     cols += [f"{body}_{bit}" for body in bodies for bit in ("on", "rot_on")]
     return cols + ["seconds"]
 
 
-def masked_targets(mm, goal, root, terrain) -> Tensor:
+def masked_targets(mm, goal, root_pos: Tensor, root_rot: Tensor, ground_height) -> Tensor:
     """[N, 9B + 2B + 1] the final MaskedMimic target, in the robot's own frame.
+
+    ``mm`` is a ``ball_chase.GoalConditioning`` (or anything with its six
+    fields); ``ground_height`` the env's ground query
+    (``TaskInputs.ground_height``).
 
     Per conditionable body: position, x forward and y left of the robot in its
     heading frame and z the height above the ground under the target; then
@@ -114,16 +118,16 @@ def masked_targets(mm, goal, root, terrain) -> Tensor:
     Then which of those the prior is actually told (pos, rot per body), and
     the lead time of the final slot. A target it is not told is zero.
     """
-    n = root.root_pos.shape[0]
+    n = root_pos.shape[0]
     cond = goal.conditionable_body_ids.tolist()
     steps = mm.ref_pos.shape[1]
     slot = steps - 1
-    inv = rotations.calc_heading_quat_inv(root.root_rot, True)
+    inv = rotations.calc_heading_quat_inv(root_rot, True)
     masks = mm.target_bodies_masks.view(n, steps, len(cond), 2)[:, slot]
     world = mm.ref_pos[:, slot][:, cond]                              # [N, B, 3]
     b = world.shape[1]
-    rel = world - root.root_pos.unsqueeze(1)
-    ground = terrain.get_ground_heights(world[..., :2].reshape(-1, 2)).view(n, b)
+    rel = world - root_pos.unsqueeze(1)
+    ground = ground_heights_of(ground_height, world[..., :2])
     inv_b = inv.unsqueeze(1).expand(n, b, 4).reshape(-1, 4)
     local = rotations.quat_rotate(inv_b, rel.reshape(-1, 3), True).view(n, b, 3)
     local[..., 2] = world[..., 2] - ground
@@ -275,9 +279,11 @@ class LeRobotRecorder(ControlComponent):
 
     config: LeRobotRecorderConfig
 
-    def __init__(self, config: LeRobotRecorderConfig, env: "BaseEnv"):
-        super().__init__(config, env)
-        self._every = max(int(round(1.0 / (config.fps * env.dt))), 1)
+    def __init__(self, config: LeRobotRecorderConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        self._world = ChaseWorld.of(inputs)
+        self._world.register("recorder", self)
+        self._every = max(int(round(1.0 / (config.fps * inputs.dt))), 1)
         self._steps = 0
         self._episode_index = 0
         self._frame_total = 0
@@ -288,8 +294,10 @@ class LeRobotRecorder(ControlComponent):
         # env, so envs are recorded in parallel and flushed independently.
         self._frames: Dict[int, List[np.ndarray]] = {}
         self._rows: Dict[int, List[dict]] = {}
-        self._reset_pending = torch.zeros(
-            env.num_envs, dtype=torch.bool, device=env.device
+        # Never row-reset (shared): a reset SETS it, and the next step reads it.
+        self._reset_pending = self.state.shared(
+            "reset_pending",
+            torch.zeros(inputs.num_envs, dtype=torch.bool, device=inputs.device),
         )
         self._root = os.path.abspath(config.root)
         self._announced = False
@@ -297,18 +305,23 @@ class LeRobotRecorder(ControlComponent):
         # by one, so the ball does not exist yet while this runs.
         # A catch between two sampled frames still ends the pursuit; the
         # flag carries that across to the next sample.
-        self._cut_pending = torch.zeros(
-            env.num_envs, dtype=torch.bool, device=env.device
+        self._cut_pending = self.state.shared(
+            "cut_pending",
+            torch.zeros(inputs.num_envs, dtype=torch.bool, device=inputs.device),
         )
-        self._last_plan: Optional[Tensor] = None
+        self._last_plan = self.state.shared(
+            "last_plan",
+            torch.zeros(inputs.num_envs, dtype=torch.long, device=inputs.device),
+        )
+        self._have_plan = False
         self._dropped = 0
         self._crowded_out = 0
 
-        effective_fps = 1.0 / (self._every * env.dt)
+        effective_fps = 1.0 / (self._every * inputs.dt)
         if abs(effective_fps - config.fps) > 1e-6:
             print(
                 f"[recorder] {config.fps} Hz is not a divisor of the "
-                f"{1.0 / env.dt:.0f} Hz control rate; recording at "
+                f"{1.0 / inputs.dt:.0f} Hz control rate; recording at "
                 f"{effective_fps:.2f} Hz instead (every {self._every} steps)",
                 flush=True,
             )
@@ -318,31 +331,33 @@ class LeRobotRecorder(ControlComponent):
     # Lifecycle
     # ------------------------------------------------------------------
 
-    def reset(self, env_ids: Tensor) -> None:
+    def reset_rows(self, env_ids: Tensor, state: RobotState) -> None:
         """A reset teleports the robot: whatever was being recorded is over.
 
         Keeping the frames either side of it in one episode would splice two
         unrelated trajectories together and teach the student a transition
         that cannot happen.
         """
+        super().reset_rows(env_ids, state)
         if len(env_ids) > 0:
             self._reset_pending[env_ids] = True
 
-    def populate_context(self, ctx: EnvContext) -> None:
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
         """Recording only: publishes nothing."""
+        return {}
 
     def _plan_id(self) -> Tensor:
         """The ball's plan counter; bumps on every throw and course change."""
-        ball = self.env.control_manager.components.get(self.config.ball_component)
+        ball = self._world.peer("ball", required=False)
         source = getattr(ball, "command_source", None)
         plan = getattr(source, "plan_id", None)
         if plan is None:
             return torch.zeros(
-                self.env.num_envs, dtype=torch.long, device=self.env.device
+                self.inputs.num_envs, dtype=torch.long, device=self.inputs.device
             )
         return plan
 
-    def _crowded(self) -> Tensor:
+    def _crowded(self, state: RobotState) -> Tensor:
         """Envs with another robot close enough to be in frame.
 
         Another env's dog is an object the labels say nothing about, and its
@@ -351,15 +366,15 @@ class LeRobotRecorder(ControlComponent):
         behind -- but it is a test that cannot miss.
         """
         limit = self.config.min_neighbour_m
-        if limit <= 0 or self.env.num_envs < 2:
+        if limit <= 0 or self.inputs.num_envs < 2:
             return torch.zeros(
-                self.env.num_envs, dtype=torch.bool, device=self.env.device
+                self.inputs.num_envs, dtype=torch.bool, device=self.inputs.device
             )
         from protomotions.envs.control.env_separation import (  # noqa: PLC0415
             nearest_neighbour,
         )
 
-        xy = self.env.simulator.get_root_state().root_pos[:, :2]
+        xy = state.root_pos[:, :2]
         return nearest_neighbour(xy) < limit
 
     def _thrown(self) -> Tensor:
@@ -372,14 +387,19 @@ class LeRobotRecorder(ControlComponent):
         at 0.4% of frames, and every one of them was a catch.
         """
         plan = self._plan_id()
-        if self._last_plan is None:
-            self._last_plan = plan.clone()
+        if not self._have_plan:
+            self._have_plan = True
+            self._last_plan.copy_(plan)
             return torch.zeros_like(plan, dtype=torch.bool)
         moved = plan != self._last_plan
-        self._last_plan = plan.clone()
+        self._last_plan.copy_(plan)
         return moved
 
-    def step(self) -> None:
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        self._record(state)
+        return {}
+
+    def _record(self, state: RobotState) -> None:
         if self._done:
             return
         for env_id in self._reset_pending.nonzero(as_tuple=False).flatten().tolist():
@@ -392,12 +412,12 @@ class LeRobotRecorder(ControlComponent):
         # unusable if it happens on the step that frame was rendered for.
         thrown = self._thrown()
         self._cut_pending |= thrown
-        crowded = self._crowded()
+        crowded = self._crowded(state)
         self._steps += 1
         if self._steps % self._every != 0:
             return
 
-        images = self.env.simulator.get_camera_images()
+        images = self._world.camera_images()
         frame_batch = images.get(self.config.camera)
         if frame_batch is None:
             if not self._announced:
@@ -413,8 +433,8 @@ class LeRobotRecorder(ControlComponent):
         if not self._announced:
             self._report_foot_sensors()
             self._announced = True
-        state = self._state()
-        action, extras = self._action()
+        robot_state = self._state(state)
+        action, extras = self._action(state)
         eye = self._eye()
         if eye is not None:
             frame_batch = eye.crop(frame_batch)
@@ -422,7 +442,7 @@ class LeRobotRecorder(ControlComponent):
         if frames.shape[-1] == 4:
             frames = frames[..., :3]
 
-        for env_id in range(self.env.num_envs):
+        for env_id in range(self.inputs.num_envs):
             # An episode is ONE PURSUIT: throw to catch. It ends at the
             # catch because past that point the future stops being
             # predictable from the present -- the next ball has not been
@@ -451,7 +471,7 @@ class LeRobotRecorder(ControlComponent):
             )
             rows.append(
                 {
-                    "observation.state": state[env_id],
+                    "observation.state": robot_state[env_id],
                     "action": action[env_id],
                     "ball_visible": bool(extras["visible"][env_id]),
                     "ball_xy": extras["ball_xy"][env_id],
@@ -472,7 +492,7 @@ class LeRobotRecorder(ControlComponent):
     # What gets written
     # ------------------------------------------------------------------
 
-    def _state(self) -> np.ndarray:
+    def _state(self, state: RobotState) -> np.ndarray:
         """Proprioception -- and only things a real go2 could measure.
 
         No ball, no world position, no heading: an IMU (gravity direction and
@@ -480,19 +500,16 @@ class LeRobotRecorder(ControlComponent):
         the joints. Put anything else here and the dataset trains a policy
         that cannot be deployed.
         """
-        sim = self.env.simulator
-        root = sim.get_root_state()
-        rot = root.root_rot
-        gravity = torch.zeros_like(root.root_pos)
+        rot = state.root_rot
+        gravity = torch.zeros_like(state.root_pos)
         gravity[:, 2] = -1.0
         parts = [
             rotations.quat_rotate_inverse(rot, gravity, True),
-            rotations.quat_rotate_inverse(rot, root.root_vel, True),
-            rotations.quat_rotate_inverse(rot, root.root_ang_vel, True),
+            rotations.quat_rotate_inverse(rot, state.root_vel, True),
+            rotations.quat_rotate_inverse(rot, state.root_ang_vel, True),
         ]
-        dof = sim.get_dof_state()
-        parts.append(dof.dof_pos)
-        parts.append(dof.dof_vel)
+        parts.append(state.dof_pos)
+        parts.append(state.dof_vel)
         # Load under each foot. A go2 has force sensors there, so this is
         # proprioception and not a simulator privilege -- and it is what the
         # demonstrator reads to decide which way to sweep when it loses
@@ -512,7 +529,7 @@ class LeRobotRecorder(ControlComponent):
     def _eye(self):
         if not self.config.eye_component:
             return None
-        return self.env.control_manager.components.get(self.config.eye_component)
+        return self._world.peer("eye", required=False)
 
     def _report_foot_sensors(self) -> None:
         """Say once whether the foot loads are real, because zeros are not.
@@ -521,57 +538,43 @@ class LeRobotRecorder(ControlComponent):
         the demonstrator's lean rule silently collapses to a constant, and
         nothing complains until the trained policy only ever turns one way.
         """
-        sim = self.env.simulator
-        sensors = getattr(sim, "_contact_sensor_map", {})
         load = self._foot_load()
         print(
-            f"[recorder] contact sensors: {len(sensors)} "
-            f"({sorted(sensors)[:6]}), foot load "
+            f"[recorder] contact sensors: {self._world.contact_sensor_count()}, foot load "
             f"{'unreadable' if load is None else load[0].tolist()}",
             flush=True,
         )
 
     def _foot_load(self) -> Optional[Tensor]:
-        """Contact force magnitude under each contact body, or None.
-
-        The populated field is rigid_body_contact_forces -- RobotState also
-        carries a rigid_body_contacts that this path leaves as None, and
-        reading that one drops the foot loads out of the state vector
-        without a word.
-        """
-        ids = getattr(self.env, "contact_body_ids", None)
-        if ids is None or len(ids) == 0:
+        """Contact force magnitude under each contact body
+        (``robot.contact_bodies`` order), or None."""
+        names = getattr(self.inputs.robot, "contact_bodies", None)
+        if not names or isinstance(names, str):
             return None
-        contacts = self.env.simulator.get_bodies_contact_buf()
-        forces = getattr(contacts, "rigid_body_contact_forces", None)
-        if forces is None:
-            forces = getattr(contacts, "rigid_body_contacts", None)
-        if forces is None:
-            return None
-        return forces[:, ids].norm(dim=-1)
+        return self._world.contact_load(list(names))
 
-    def _action(self):
+    def _action(self, state: RobotState):
         """The demonstrator's target, in the robot's own heading frame."""
-        goal = self.env.control_manager.components[self.config.goal_component]
-        root = self.env.simulator.get_root_state()
-        heading = rotations.calc_heading(root.root_rot, True)
+        goal = self._world.peer("goal")
+        heading = rotations.calc_heading(state.root_rot, True)
         cos, sin = torch.cos(-heading), torch.sin(-heading)
 
         def to_body(world_xy):
-            d = world_xy - root.root_pos[:, :2]
+            d = world_xy - state.root_pos[:, :2]
             return torch.stack(
                 [cos * d[:, 0] - sin * d[:, 1], sin * d[:, 0] + cos * d[:, 1]],
                 dim=-1,
             )
 
         # The action IS the MaskedMimic conditioning -- the final target the
-        # demonstrator handed the prior this step (see masked_targets). The
-        # DAgger driver keeps the referee's in _label_mm; otherwise it is the
-        # demonstrator's own.
-        mm = getattr(goal, "_label_mm", None)
-        if mm is None:
-            mm = getattr(goal, "_last_mm", None)
-        action = masked_targets(mm, goal, root, self.env.terrain)
+        # demonstrator handed the prior (see masked_targets): the one it
+        # composed for the frame in hand, i.e. last step's. Always the
+        # demonstrator's own, also while a DAgger driver (VlaGoalControl)
+        # sends something else.
+        mm = goal.recorded_conditioning()
+        action = masked_targets(
+            mm, goal, state.root_pos, state.root_rot, self.inputs.ground_height
+        )
         eye = self._eye()
         if eye is not None:
             gaze = eye.rule_gaze() if hasattr(eye, "rule_gaze") else eye.next_gaze()
@@ -804,7 +807,7 @@ class LeRobotRecorder(ControlComponent):
                 # yet) and last commanded -- its inputs, not the labels.
                 "input_prev_response_index": {"dtype": "int64", "shape": [1], "names": None},
                 "input_prev_heading": {"dtype": "float32", "shape": [1], "names": None},
-            } if getattr(self.env.control_manager.components.get(self.config.goal_component),
+            } if getattr(self._world.peer("goal", required=False),
                          "_vla_inputs_now", None) is not None else {}),
             "ball_xy": {
                 "dtype": "float32",
@@ -819,7 +822,7 @@ class LeRobotRecorder(ControlComponent):
         }
 
     def _colors(self) -> List[str]:
-        ball = self.env.control_manager.components.get(self.config.ball_component)
+        ball = self._world.peer("ball", required=False)
         source = getattr(ball, "command_source", None)
         return list(getattr(getattr(source, "config", None), "colors", None) or ["red"])
 
@@ -845,10 +848,11 @@ class LeRobotRecorder(ControlComponent):
 
     def _language(self, goal):
         """(task_index, response_index) per env for this frame."""
-        ball = self.env.control_manager.components.get(self.config.ball_component)
+        ball = self._world.peer("ball", required=False)
         texts = language_texts(
             goal, getattr(ball, "command_source", None), self.config.prompts,
-            self.config.responses, self._colors(), self.env.num_envs, self.env.device,
+            self.config.responses, self._colors(), self.inputs.num_envs,
+            self.inputs.device,
         )
         tasks = {t: i for i, t in enumerate(self._tasks())}
         responses = {t: i for i, t in enumerate(self._responses())}
@@ -857,7 +861,7 @@ class LeRobotRecorder(ControlComponent):
         return task_index, response_index
 
     def _action_names(self) -> List[str]:
-        goal = self.env.control_manager.components[self.config.goal_component]
+        goal = self._world.peer("goal")
         names = masked_target_names(goal)
         if self.config.eye_component:
             names += ["gaze_u", "gaze_v", "gaze_zoom"]
@@ -868,9 +872,11 @@ class LeRobotRecorder(ControlComponent):
         names = [f"gravity_{a}" for a in "xyz"]
         names += [f"lin_vel_{a}" for a in "xyz"]
         names += [f"ang_vel_{a}" for a in "xyz"]
-        dofs = list(self.env.robot_config.kinematic_info.dof_names)
+        robot = self.inputs.robot
+        dofs = list(robot.kinematic_info.dof_names)
         names += [f"{d}.pos" for d in dofs] + [f"{d}.vel" for d in dofs]
-        names += [f"{b}.load" for b in (self.env.robot_config.contact_bodies or [])]
+        contact = robot.contact_bodies
+        names += [f"{b}.load" for b in (contact if isinstance(contact, list) else [])]
         if self.config.eye_component:
             names += ["gaze_u", "gaze_v", "gaze_zoom"]
         if len(names) != state_dim:
@@ -921,8 +927,7 @@ class LeRobotRecorder(ControlComponent):
         eye = self._eye()
         if eye is not None:
             return (eye.config.out_res, eye.config.out_res)
-        cameras = getattr(self.env.simulator.config, "onboard_cameras", {}) or {}
-        cam = cameras.get(self.config.camera)
+        cam = self._world.onboard_cameras().get(self.config.camera)
         if cam is None:
             return (0, 0)
         return (cam.height, cam.width)

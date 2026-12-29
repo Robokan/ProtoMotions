@@ -43,10 +43,9 @@ from protomotions.simulator.isaaclab.config import (
     IsaacLabSimParams,
     IsaacLabPhysXParams,
 )
-from protomotions.simulator.genesis.config import GenesisSimParams
 from protomotions.simulator.newton.config import NewtonSimParams
 from protomotions.components.pose_lib import ControlInfo
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 VELOCITY_LIMIT = 30.0
@@ -83,6 +82,14 @@ CONTROL_OVERRIDES = {
 
 @dataclass
 class DogV2RobotConfig(RobotConfig):
+    # Anatomical forward is root-local -X: the BVH trunk is Y-up at identity
+    # (the corpus root quats stand it up), and in the root frame the head sits
+    # at -X and fast root motion is along -X (dog_full.pt, 295k frames). The
+    # left/right pair test in scripts/identify_robot_facing_axis.py is
+    # degenerate here (the pairs separate along the up axis), so this was
+    # measured from the corpus instead.
+    semantic_forward_axis_xy: Tuple[float, float] = (-1.0, 0.0)
+
     common_naming_to_robot_body_names: Dict[str, List[str]] = field(
         default_factory=lambda: {
             # hind feet
@@ -301,11 +308,17 @@ class DogV2RobotConfig(RobotConfig):
         )
     )
 
+    # 50 Hz policy. These used to be fps=200/decimation=4 blocks on every
+    # PhysX/Newton backend; decimation is now derived as fps // control_hz
+    # (= 4). The blocks are fresh (not the HUMANOID_* templates) so the
+    # quadruped solver tuning is kept exactly; mujoco is left to the derived
+    # default, control_hz * 20 = 1000 fps, which is what it ran at before.
+    control_hz: int = 50
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
+        default_factory=lambda: SimulatorParams.humanoid(
+            50,
             isaacgym=IsaacGymSimParams(
                 fps=200,
-                decimation=4,
                 substeps=2,
                 physx=IsaacGymPhysXParams(
                     num_position_iterations=4,
@@ -315,21 +328,14 @@ class DogV2RobotConfig(RobotConfig):
             ),
             isaaclab=IsaacLabSimParams(
                 fps=200,
-                decimation=4,
                 physx=IsaacLabPhysXParams(
                     num_position_iterations=4,
                     num_velocity_iterations=0,
                     max_depenetration_velocity=1,
                 ),
             ),
-            genesis=GenesisSimParams(
-                fps=200,
-                decimation=4,
-                substeps=2,
-            ),
             newton=NewtonSimParams(
                 fps=200,
-                decimation=4,
                 use_cuda_graph=True,
                 nconmax=60,
                 njmax=500,

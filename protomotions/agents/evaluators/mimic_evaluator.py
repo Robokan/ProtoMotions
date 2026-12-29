@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import logging
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -29,8 +31,7 @@ class MimicEpisodeContext:
 class MimicEvaluator(BaseEvaluator):
     """Evaluator for Mimic agent's motion tracking performance."""
 
-    def __init__(self, agent: Any, fabric: Any, config: MimicEvaluatorConfig):
-        super().__init__(agent, fabric, config)
+    config: MimicEvaluatorConfig
 
     @property
     def motion_lib(self) -> MotionLib:
@@ -40,7 +41,7 @@ class MimicEvaluator(BaseEvaluator):
     @property
     def motion_manager(self) -> MimicMotionManager:
         """Motion manager (from env)."""
-        return self.env.motion_manager
+        return self.env.reference_motion.motion_manager
 
     def _register_plugins(self) -> None:
         """Register metric computation plugins."""
@@ -68,17 +69,21 @@ class MimicEvaluator(BaseEvaluator):
         return metrics
 
     def initialize_eval(self) -> Dict:
-        """Initialize evaluation tracking and cache env state for restoration."""
+        """Initialize evaluation tracking and cache the state eval will overwrite.
+
+        Saves the env state (the clip assignment is part of it) and the model's
+        rollout context, both restored by ``cleanup_after_evaluation``.
+        """
         num_motions = self.motion_lib.num_motions()
         motion_lengths = self.motion_lib.get_motion_length(None)
         motion_num_frames = (motion_lengths / self.env.dt).floor().long()
         motion_num_frames = motion_num_frames.clamp(max=self.config.max_eval_steps)
         self._init_eval_component_buffers(num_motions)
 
-        # Cache env + motion manager state (restored in cleanup_after_evaluation)
-        self._env_snapshot = self.env.save_state()
-        self._cached_motion_ids = self.motion_manager.motion_ids.clone()
-        self._cached_motion_times = self.motion_manager.motion_times.clone()
+        # Cache env and model rollout context (restored in
+        # cleanup_after_evaluation). Evaluation reseeds the model context of every
+        # env it resets, so training would otherwise resume with eval's context.
+        self._save_training_state()
 
         return self._create_metrics(
             num_motions, motion_num_frames, self.config.max_eval_steps
@@ -95,13 +100,19 @@ class MimicEvaluator(BaseEvaluator):
         filename = f"failed_motions_epoch_{epoch}_rank_{self.fabric.global_rank}.txt"
         self._save_list_to_file(failed_motions, filename, subdirectory="failed_motions")
 
-    def _update_motion_sampling_weights(self) -> None:
+    def _update_motion_sampling_weights(self, result) -> None:
         """Update motion sampling weights based on evaluation component failures."""
-        if self._motion_failed is None:
+        if (
+            result.evaluated is None
+            or not self.config.failure_components
+            or self.config.eval_metrics_every is None
+        ):
             return
 
-        failed_motions = torch.nonzero(self._motion_failed).flatten().tolist()
-        success_motions = torch.nonzero(~self._motion_failed).flatten().tolist()
+        failed_motions = torch.nonzero(result.failed & result.evaluated).flatten().tolist()
+        success_motions = torch.nonzero(~result.failed & result.evaluated).flatten().tolist()
+        if not failed_motions and not success_motions:
+            return
 
         self._save_failed_motions(failed_motions, self.agent.current_epoch)
 
@@ -113,78 +124,65 @@ class MimicEvaluator(BaseEvaluator):
             self.config.motion_weights_rules.motion_weights_update_failure_discount,
             self.config.eval_metrics_every,
         )
-        new_weights = self.env.motion_manager.motion_weights.clone()
+        new_weights = self.env.reference_motion.motion_manager.motion_weights.clone()
         new_weights[success_motions] *= success_discount
         if failure_discount != 0:
             new_weights[failed_motions] /= failure_discount
         else:
             new_weights[failed_motions] = 1.0
-        self.env.motion_manager.update_sampling_weights(new_weights)
+        # The writer floors every eligible clip and keeps the ineligible at 0.
+        self.env.reference_motion.motion_manager.set_sampling_weights(
+            new_weights,
+            floor=self._resolved_min_motion_weight(new_weights.shape[0]),
+            ceiling=float("inf"),
+        )
 
-    def _park_inactive_envs(self, active_env_ids: Tensor) -> None:
-        """Move envs not in ``active_env_ids`` far below the terrain.
+    def _resolved_min_motion_weight(self, num_motions: int) -> float:
+        """Resolve ``min_motion_weight``, which may be the string '1/num_motions'.
 
-        With scene-paired motions, ``_build_eval_batches`` returns a single
-        batch whose ``env_ids`` (from ``get_unique_fixed_motions``) can be
-        much smaller than ``num_envs`` -- the remaining envs would otherwise
-        keep running physics with their (replicated) scenes, contributing
-        substantially to the PhysX broadphase pair budget and triggering
-        ``foundLostPairsCapacity`` overflow at large num_envs (silent contact
-        drops -> tunneling -> phantom failures).
-
-        Parking those envs at z << 0 removes their AABBs from the broadphase
-        active region without changing the policy's view of the rollout.
+        Without this floor the success discount compounds without bound: at the
+        default 0.999 with ``eval_metrics_every=200`` each update multiplies a
+        succeeding motion's weight by 0.82, so after ~80 updates it sits at ~1e-7
+        while any motion that failed once is reset to 1.0. Sampling then collapses
+        onto whichever handful of clips failed most recently, and every
+        distribution-sensitive metric starts tracking that churn rather than the
+        policy. The floor keeps the curriculum a re-weighting rather than a
+        replacement of the training set.
         """
-        if active_env_ids is None or active_env_ids.numel() >= self.num_envs:
-            return
-        all_mask = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
-        all_mask[active_env_ids] = False
-        inactive_env_ids = torch.nonzero(all_mask, as_tuple=False).flatten()
-        if inactive_env_ids.numel() == 0:
-            return
-        self.env.simulator.park_envs(inactive_env_ids)
+        min_weight = self.config.motion_weights_rules.min_motion_weight
+        if isinstance(min_weight, str):
+            if min_weight == "1/num_motions":
+                return 1.0 / max(num_motions, 1)
+            return float(min_weight)
+        return float(min_weight)
 
-    def evaluate_episode(self, env_ids: torch.Tensor, max_steps: int) -> None:
-        """Run a single episode batch, optionally with EMA action smoothing.
+    def _reset_episode(self, env_ids: torch.Tensor):
+        """Reset the full physics batch while scoring only unique motion IDs.
 
-        When eval_action_ema_alpha is set, actions are low-pass filtered to
-        simulate deployment conditions. Motions that fail under EMA get higher
-        sampling weight, creating curriculum pressure toward smooth policies.
+        Evaluation is an ordinary rollout in which only ``env_ids`` are scored. Every
+        other env plays its background clip (see ``_background_motion_ids``) and, like
+        a training env, restarts it whenever it falls or the clip ends. No env is
+        parked or left idle: all envs share one physics scene, so the unscored ones
+        should load it the way training does. Parking them below the floor instead
+        cost ~12.8 points of SAMP eval success at 8192 envs (75.96% vs 88.80%).
+        Scoring stays on the deduped ``env_ids`` subset -- widening it would corrupt
+        the motion-id-indexed buffers (duplicate indices drop writes).
+
+        Every env reset here, scored or not, also gets fresh model rollout context
+        (for example MaskedMimic's per-episode latent noise), as training does after
+        an env finishes. ``env.reset`` already clears the env's own history.
         """
-        ema_alpha = self.config.eval_action_ema_alpha
+        all_env_ids = torch.arange(self.num_envs, device=self.device)
+        return super()._reset_episode(all_env_ids)
 
-        self._on_episode_start(env_ids)
-
-        # Park envs that aren't part of this batch so they don't generate
-        # PhysX broadphase pairs / contacts during the eval. Pre-eval state is
-        # restored later in cleanup_after_evaluation via env.restore_state().
-        self._park_inactive_envs(env_ids)
-
-        obs, _ = self.env.reset(env_ids, **self._get_reset_kwargs())
-        self.agent.pre_collect_step(0)
-        obs = self.agent.add_agent_info_to_obs(obs)
-        obs_td = self.agent.obs_dict_to_tensordict(obs)
-
-        prev_actions = None
-
-        for step_idx in range(max_steps):
-            model_outs = self.agent.model(obs_td)
-            actions = model_outs.get("mean_action", model_outs.get("action"))
-
-            # Apply EMA smoothing (deployment simulation)
-            if ema_alpha is not None:
-                if prev_actions is None:
-                    prev_actions = actions.clone()
-                actions = ema_alpha * actions + (1.0 - ema_alpha) * prev_actions
-                prev_actions = actions.clone()
-
-            obs, rewards, dones, terminated, extras = self.env.step(actions)
-            self.agent.pre_collect_step(step_idx + 1)
-            obs = self.agent.add_agent_info_to_obs(obs)
-            obs_td = self.agent.obs_dict_to_tensordict(obs)
-
-            self._check_eval_components(env_ids, step_idx)
-            self._on_episode_step(env_ids, extras, actions)
+    def _reset_envs(self, env_ids: Tensor):
+        self.motion_manager.assign(
+            env_ids,
+            motion_times=torch.zeros_like(
+                env_ids, dtype=self.motion_manager.motion_times.dtype
+            ),
+        )
+        return super()._reset_envs(env_ids)
 
     def run_evaluation(self) -> None:
         """Run evaluation across multiple motions."""
@@ -230,27 +228,47 @@ class MimicEvaluator(BaseEvaluator):
 
     # --- Hook overrides ---
 
+    def _background_motion_ids(self) -> Tensor:
+        """The clip each env plays while it is not being scored.
+
+        An env with a fixed (scene-paired) clip plays that clip, the only one its
+        scene objects match. Any other env plays library clip ``env_id % num_motions``:
+        a fixed choice rather than a random draw, so evaluation stays reproducible,
+        and one that spreads the unscored envs over different clips.
+        """
+        env_ids = torch.arange(self.num_envs, device=self.device)
+        motion_ids = env_ids % self.motion_lib.num_motions()
+        fixed = self.motion_manager.fixed_motion_ids_per_env
+        if fixed is not None:
+            motion_ids = torch.where(fixed != -1, fixed, motion_ids)
+        return motion_ids
+
     def _on_episode_start(self, env_ids: Tensor) -> None:
-        """Set motion_ids/times in the motion manager before reset."""
-        self.motion_manager.motion_ids[env_ids] = self._episode_ctx.motion_ids
-        self.motion_manager.motion_times[env_ids] = 0.0
+        """Set motion_ids/times in the motion manager before reset.
+
+        Every env starts its background clip from frame 0, then the scored
+        subset is overlaid with this batch's motions.
+        """
+        self.motion_manager.set_assignment(
+            self._background_motion_ids(),
+            torch.zeros_like(self.motion_manager.motion_times),
+        )
+        self.motion_manager.assign(env_ids, motion_ids=self._episode_ctx.motion_ids)
 
     def _get_reset_kwargs(self) -> dict:
         """Customize env.reset() for mimic evaluation."""
         return {"sample_flat": True, "disable_motion_resample": True}
 
-    def _check_eval_components(self, env_ids: Tensor, step_idx: int) -> None:
-        """Filter by frame limits and check failures only for active clips."""
-        still_active = self._episode_ctx.frame_limits > step_idx
-        if still_active.any():
-            active_env_ids = env_ids[still_active]
-            active_motion_ids = self._episode_ctx.motion_ids[still_active]
-            self._check_evaluation_failures(active_env_ids, active_motion_ids)
+    def _scored_trials(self, env_ids: Tensor, step_idx: int):
+        """Score each motion only until its window ends or it fails."""
+        motion_ids = self._episode_ctx.motion_ids
+        active = (self._episode_ctx.frame_limits > step_idx) & ~self._evaluation.failed[motion_ids]
+        return env_ids[active], motion_ids[active]
 
-    def _on_episode_step(self, env_ids: Tensor, extras: Dict, actions: Tensor) -> None:
+    def _on_episode_step(self, env_ids: Tensor, trial_ids: Tensor, extras: Dict, actions: Tensor) -> None:
         """Collect smoothness metrics each step."""
         self._record_trajectory_step(
-            self._metrics, extras, env_ids, self._episode_ctx.motion_ids, actions
+            self._metrics, extras, env_ids, trial_ids, actions
         )
 
     def _record_trajectory_step(
@@ -276,9 +294,8 @@ class MimicEvaluator(BaseEvaluator):
                 )
 
     def process_eval_results(self) -> Tuple[Dict, Optional[float], int]:
-        """Process results and update motion sampling weights."""
+        """Process results without changing training's sampling distribution."""
         to_log, success_rate, num_eval_items = super().process_eval_results()
-        self._update_motion_sampling_weights()
 
         additional_metrics = self._compute_additional_metrics(self._metrics)
         to_log.update(additional_metrics)
@@ -294,42 +311,8 @@ class MimicEvaluator(BaseEvaluator):
 
         return to_log, success_rate, num_eval_items
 
-    def cleanup_after_evaluation(self) -> None:
-        """Restore env and motion manager state after evaluation."""
-        self.motion_manager.motion_ids = self._cached_motion_ids
-        self.motion_manager.motion_times = self._cached_motion_times
-        self.env.restore_state(self._env_snapshot)
-
-        del self._env_snapshot
-        del self._cached_motion_ids
-        del self._cached_motion_times
-        super().cleanup_after_evaluation()
-
-    def _plot_per_frame_metrics(
-        self, metrics: Dict, actions_storage: list = None
-    ) -> None:
-        """
-        Plot per-frame metrics vs time when evaluating a single motion.
-        Uses base class plotting with custom colors for contact forces.
-
-        Args:
-            metrics: Dictionary of MotionMetrics objects
-            actions_storage: List of action arrays for plotting (optional, currently unused)
-        """
-        # Define custom colors for specific metrics
-        custom_colors = {}
-
-        # Only plot metrics that were actually collected
-        eval_metric_keys = list(self.config.evaluation_components.keys())
-        available_keys = [k for k in eval_metric_keys if k in metrics]
-
-        # Use base class generic plotting with custom colors
-        super()._plot_per_frame_metrics(
-            metrics,
-            keys_to_plot=available_keys if available_keys else None,
-            custom_colors=custom_colors,
-            output_filename="metrics_per_frame_plot.png",
-        )
+    def update_training_state(self, result):
+        self._update_motion_sampling_weights(result)
 
     def _save_predicted_motion_lib(
         self, metrics: Dict[str, MotionMetrics], epoch: int
@@ -350,8 +333,9 @@ class MimicEvaluator(BaseEvaluator):
             "rigid_body_rot",
             "rigid_body_vel",
             "rigid_body_ang_vel",
-            "rigid_body_contacts",
         ]
+        if self.env.simulator.has_complete_contact_labels:
+            required_keys.append("rigid_body_contacts")
 
         # Ensure required data exists
         for k in required_keys:
@@ -367,6 +351,27 @@ class MimicEvaluator(BaseEvaluator):
         assert (
             motion_num_frames.shape[0] == num_motions
         ), "motion_num_frames size mismatch"
+
+        # Mask motions that were never rolled out, so the saved lib doesn't
+        # contain zero-filled phantom frames that trip the playback assertion.
+        # frame_counts is incremented by MotionMetrics.update; zero here means
+        # no env ever wrote a frame for this motion.  Motion IDs stay aligned
+        # with the GT lib; un-rolled motions simply have length 0 in the saved file.
+        rolled_out = metrics["dof_pos"].frame_counts.to(device=device) > 0
+        num_skipped = int((~rolled_out).sum().item())
+        if num_skipped > 0:
+            print(
+                f"Predicted MotionLib: masking {num_skipped} / {num_motions} "
+                f"un-rolled-out motions (length set to 0)"
+            )
+        # Every packed channel must contain that frame; a scheduled length is
+        # only an upper bound. Never export an unwritten zero-filled tail.
+        for key in required_keys:
+            metric = metrics[key]
+            motion_num_frames = torch.minimum(
+                motion_num_frames,
+                metric.frame_counts.to(device=device).long().clamp(max=metric.data.shape[1]),
+            )
 
         lengths_shifted = motion_num_frames.roll(1)
         lengths_shifted[0] = 0
@@ -416,54 +421,26 @@ class MimicEvaluator(BaseEvaluator):
         gvs = gvs_flat.view(-1, num_bodies, 3)
         gavs = gavs_flat.view(-1, num_bodies, 3)
 
-        # Rigid body positions captured via "raw/rigid_body_pos" are in the
-        # simulator's world frame, so they include the per-env respawn offset
-        # the env applies on reset. The replay-time counterpart
-        # ``get_spawn_to_ref_pose_offset_with_terrain_height_correction`` adds
-        # back only ``scene_xy + fresh terrain height correction`` (and
-        # deliberately NOT ``ref_respawn_offset``, which is a spawn-only
-        # safety bump for physics). So to keep the saved lib replay-faithful,
-        # we undo exactly what replay will re-add — no more, no less.
-        #
-        # Concretely: stored ``respawn_root_offset.z`` equals
-        # ``terrain_height_at_spawn + ref_respawn_offset``; subtracting just
-        # the ``terrain_height_at_spawn`` portion leaves the 5 cm spawn bump
-        # baked into ``gts[0, root, z]`` so playback renders the "drop from
-        # 5 cm, then settle" trajectory the policy actually experienced.
-        # Velocities/rotations are invariant under a constant translation.
-        per_motion_offset = torch.zeros(
-            num_motions, 3, device=device, dtype=gts.dtype
-        )
+        # The recorded positions are in the simulator's world frame, so they
+        # carry each env's spawn placement. A replay adds back the scene XY
+        # and the terrain height but not the spawn-only height bump, so exactly
+        # that is removed here (``PlacedReference.spawn_translation``): the saved clip
+        # keeps the "drop from the bump, then settle" trajectory the policy
+        # experienced. Velocities and rotations are translation-invariant.
+        per_motion_offset = torch.zeros(num_motions, 3, device=device, dtype=gts.dtype)
         unique_motion_ids, first_env_indices = (
             self.motion_manager.get_unique_fixed_motions()
         )
         if unique_motion_ids.numel() > 0:
-            env_offsets = self.env.respawn_root_offset[first_env_indices].to(
-                device=device, dtype=gts.dtype
-            ).clone()
-            # Strip the spawn-only ref_respawn_offset from z; keep terrain
-            # correction and scene xy.
-            env_offsets[:, 2] -= float(self.env.config.ref_respawn_offset)
-            per_motion_offset[unique_motion_ids] = env_offsets
+            per_motion_offset[unique_motion_ids] = self.env.reference.spawn_translation(
+                first_env_indices
+            ).to(device=device, dtype=gts.dtype)
         for m in range(num_motions):
             nframes = int(motion_num_frames[m].item())
             if nframes == 0:
                 continue
             start = int(length_starts[m].item())
             gts[start : start + nframes] -= per_motion_offset[m].view(1, 1, 3)
-
-        # Pack predicted contacts from metrics
-        contacts_data = metrics[
-            "rigid_body_contacts"
-        ].data  # [num_motions, max_frames, num_bodies]
-        contacts_list = []
-        for m in range(num_motions):
-            f = motion_num_frames[m].item()
-            # Clamp to available frames
-            f = min(f, contacts_data.shape[1])
-            # Convert float contacts to bool for consistency with MotionLib format
-            contacts_list.append(contacts_data[m, :f].bool().detach().clone())
-        contacts = torch.cat(contacts_list, dim=0)
 
         # Copy ground-truth motion weights and files
         gt_lib = self.motion_lib
@@ -491,8 +468,11 @@ class MimicEvaluator(BaseEvaluator):
             "motion_num_frames": motion_num_frames,
             "motion_weights": motion_weights,
             "motion_files": motion_files,
-            "contacts": contacts,  # Always save predicted contacts
+            "contacts": None,
         }
+        # Disabled contact reporting means unknown labels, not all-false labels.
+        if self.env.simulator.has_complete_contact_labels:
+            save_data["contacts"] = pack_metric("rigid_body_contacts").bool()
 
         # create dir if not exists
         output_dir = self.root_dir / "results"

@@ -40,25 +40,25 @@ the task -- ball, success radius, markers, obs, reward -- is unchanged.
 """
 
 import math
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, TYPE_CHECKING, Tuple
+from dataclasses import dataclass, field, fields
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor
 
+from protomotions.envs.control import command_source as command_sources
+from protomotions.envs.control.chase_world import ChaseWorld, ground_heights_of
+from protomotions.envs.control.command_source import RandomTargetCommandSourceConfig
+from protomotions.envs.control.mimic_control import MimicControl
+from protomotions.envs.control.target_control import TargetControlConfig
+from protomotions.envs.control.task_inputs import TaskInputs
 from protomotions.envs.steering.masked_mimic_command import (
     MaskedMimicSteeringControl,
     MaskedMimicSteeringControlConfig,
 )
-from protomotions.envs.control.target_control import (
-    RandomTargetCommandSource,
-    RandomTargetCommandSourceConfig,
-    TargetControlConfig,
-)
+from protomotions.simulator.base_simulator.config import MarkerState
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 from protomotions.utils import rotations
-
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
 
 
 # 2 feet, the brief. Kept as a named constant because it is a task definition,
@@ -183,29 +183,47 @@ class BallChaseCommandSourceConfig(RandomTargetCommandSourceConfig):
     distractor_min_sep_m: float = 1.0
 
 
-class BallChaseCommandSource(RandomTargetCommandSource):
-    """Random ball placement that respawns on a catch."""
+
+class BallChaseCommandSource(command_sources.RandomTargetCommandSource):
+    """Random ball placement that respawns on a catch.
+
+    A helper of its TargetControl: its per-env state lives in the control's
+    child registry ``ball`` (row reset, snapshot and restore reach it). The
+    counters that must survive an episode reset -- catches and the plan /
+    throw ids the demonstrator and the recorder key on -- are registered
+    ``shared`` (snapshotted, never row-reset), as they never reset in the
+    fork either. Registers the control as the chase world's ``ball``.
+    """
 
     config: BallChaseCommandSourceConfig
 
     def __init__(self, config: BallChaseCommandSourceConfig, control):
         super().__init__(config, control)
-        self.catches = torch.zeros(
-            control.env.num_envs, dtype=torch.long, device=control.env.device
-        )
+        inputs = control.inputs
+        n, dev = inputs.num_envs, inputs.device
+        self._world = ChaseWorld.of(inputs)
+        self._world.register("ball", control)
+        state = control.state.child("ball")
+        add = state.add
+
+        def counter(name: str) -> Tensor:
+            return state.shared(name, torch.zeros(n, dtype=torch.long, device=dev))
+
+        self.catches = counter("catches")
         # Per-env step count since the current ball appeared, so "how long did
         # that catch take" is recoverable for logging and for dataset filtering.
-        self.steps_since_throw = torch.zeros(
-            control.env.num_envs, dtype=torch.long, device=control.env.device
-        )
-        self.last_catch_steps = torch.zeros(
-            control.env.num_envs, dtype=torch.long, device=control.env.device
-        )
+        self.steps_since_throw = add("steps_since_throw", (), torch.long, 0)
+        self.last_catch_steps = counter("last_catch_steps")
         self._report_steps = 0
         self._report_catches = 0
         self._report_range_sum = 0.0
         self._report_closing_sum = 0.0
-        self._report_prev_range = None
+        # Last step's range, for the closing-speed readout (valid once
+        # _report_have_prev).
+        self._report_prev_range = state.shared(
+            "report_prev_range", torch.zeros(n, device=dev)
+        )
+        self._report_have_prev = False
         self._report_band_sum = [0.0] * len(_RANGE_BANDS)
         self._report_band_n = [0] * len(_RANGE_BANDS)
         self._eff_sum = [0.0] * len(_BEARING_BANDS)
@@ -213,54 +231,83 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         self._eff_n = [0] * len(_BEARING_BANDS)
         self._report_catch_steps = []
         # Ball velocity (m/s, planar); zeros unless config.moving.
-        self._tar_vel = torch.zeros(
-            control.env.num_envs, 2, device=control.env.device
-        )
+        self._tar_vel = add("tar_vel", (2,), torch.float, 0.0)
         # Incremented on every throw AND every direction change. The goal
         # control keys its deadline to this, not to the ball's position, so a
         # moving ball does not restart the deadline every step -- only when
         # the plan genuinely changes.
-        self.plan_id = torch.zeros(
-            control.env.num_envs, dtype=torch.long, device=control.env.device
-        )
+        self.plan_id = counter("plan_id")
         # Bumped on a throw only (plan_id also bumps on a course change).
-        self.throw_id = torch.zeros_like(self.plan_id)
-        n, dev = control.env.num_envs, control.env.device
+        self.throw_id = counter("throw_id")
         # This throw's question and whether it has a ball; see the config.
-        self.look = torch.zeros(n, dtype=torch.bool, device=dev)
-        self.present = torch.ones(n, dtype=torch.bool, device=dev)
+        self.look = add("look", (), torch.bool, False)
+        self.present = add("present", (), torch.bool, True)
         # Set by the goal control once a question has been answered and
         # held: the next step throws again.
-        self.rethrow_requested = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.rethrow_requested = add("rethrow_requested", (), torch.bool, False)
         # Which colour is wanted (index into config.colors), and where the
         # other colours' balls lie (per colour slot; the target's slot unused).
         k = len(config.colors)
-        self.color = torch.zeros(n, dtype=torch.long, device=dev)
-        self.others_pos = torch.zeros(n, k, 2, device=dev)
-        self.others_on = torch.zeros(n, k, dtype=torch.bool, device=dev)
+        self.color = add("color", (), torch.long, 0)
+        self.others_pos = add("others_pos", (k, 2), torch.float, 0.0)
+        self.others_on = add("others_on", (k,), torch.bool, False)
         # This throw's pose command: an index into config.poses, -1 for none.
-        self.pose = torch.full((n,), -1, dtype=torch.long, device=dev)
+        self.pose = add("pose", (), torch.long, -1)
         # "get the ball": no colour named yet (any_mode), and whether the
         # dog has picked one (locked).
-        self.any_mode = torch.zeros(n, dtype=torch.bool, device=dev)
-        self.locked = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.any_mode = add("any_mode", (), torch.bool, False)
+        self.locked = add("locked", (), torch.bool, False)
 
-    def reset(self, env_ids: Tensor) -> None:
-        super().reset(env_ids)
+    # ------------------------------------------------------------------
+    # Draws
+    # ------------------------------------------------------------------
+
+    def _rand(self, num: int) -> Tensor:
+        inputs = self.control.inputs
+        return torch.rand(num, device=inputs.device, generator=inputs.generator)
+
+    def _randint(self, high: int, num: int) -> Tensor:
+        inputs = self.control.inputs
+        return torch.randint(
+            0, high, (num,), device=inputs.device, generator=inputs.generator
+        )
+
+    # ------------------------------------------------------------------
+    # Throws
+    # ------------------------------------------------------------------
+
+    def reset(self, env_ids: Tensor, anchor_pos: Tensor, anchor_rot: Tensor) -> None:
+        super().reset(env_ids, anchor_pos, anchor_rot)
         self.steps_since_throw[env_ids] = 0
 
-    def _set_random_target(self, env_ids: Tensor) -> None:
+    def throw(self, env_ids: Tensor, root_pos: Tensor, root_rot: Tensor) -> None:
+        """Throw again for ``env_ids`` from their root poses (rows of env_ids)."""
+        if len(env_ids) == 0:
+            return
+        self._set_random_target(env_ids, root_pos, root_rot)
+
+    def _throw_from(self, env_ids: Tensor, state: RobotState) -> None:
+        anchor = self.control.inputs.robot.anchor_body_index
+        self.throw(
+            env_ids,
+            state.rigid_body_pos[env_ids, anchor],
+            state.rigid_body_rot[env_ids, anchor],
+        )
+
+    def _set_random_target(
+        self, env_ids: Tensor, root_pos: Tensor, root_rot: Tensor
+    ) -> None:
         """A throw: place the ball (base behaviour), then give it a velocity."""
-        super()._set_random_target(env_ids)
+        super()._set_random_target(env_ids, root_pos, root_rot)
         self.plan_id[env_ids] += 1
         self.throw_id[env_ids] += 1
         self.rethrow_requested[env_ids] = False
-        num, dev = len(env_ids), self.control.env.device
-        self.look[env_ids] = torch.rand(num, device=dev) < self.config.look_frac
-        self.present[env_ids] = torch.rand(num, device=dev) >= self.config.no_ball_frac
-        self.any_mode[env_ids] = torch.rand(num, device=dev) < self.config.any_color_frac
-        is_pose = torch.rand(num, device=dev) < self.config.pose_frac
-        which = torch.randint(0, max(len(self.config.poses), 1), (num,), device=dev)
+        num = len(env_ids)
+        self.look[env_ids] = self._rand(num) < self.config.look_frac
+        self.present[env_ids] = self._rand(num) >= self.config.no_ball_frac
+        self.any_mode[env_ids] = self._rand(num) < self.config.any_color_frac
+        is_pose = self._rand(num) < self.config.pose_frac
+        which = self._randint(max(len(self.config.poses), 1), num)
         self.pose[env_ids] = torch.where(is_pose, which, torch.full_like(which, -1))
         # A pose command is neither a question nor a colour request.
         self.look[env_ids] &= ~is_pose
@@ -279,9 +326,9 @@ class BallChaseCommandSource(RandomTargetCommandSource):
                 self.look[env_ids] = False
                 self.any_mode[env_ids] = False
         # A new question gets a new-looking room (SimulatorConfig.rooms).
-        self.control.env.simulator.randomize_rooms(env_ids)
+        self._world.randomize_rooms(env_ids)
         self.locked[env_ids] = False
-        self._scatter_colors(env_ids)
+        self._scatter_colors(env_ids, root_pos[:, :2])
         # "no ball" for a colourless prompt means no ball of ANY colour.
         empty = env_ids[self.any_mode[env_ids] & ~self.present[env_ids]]
         self.others_on[empty] = False
@@ -292,32 +339,31 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         # An absent ball does not roll: nothing for a leash to re-throw.
         self._tar_vel[env_ids] *= self.present[env_ids].float().unsqueeze(-1)
 
-    def _scatter_colors(self, env_ids: Tensor) -> None:
-        """Pick the wanted colour and lay the distractors down around the dog."""
+    def _scatter_colors(self, env_ids: Tensor, center: Tensor) -> None:
+        """Pick the wanted colour and lay the distractors down around the dog
+        (``center``: the dog's planar position, one row per env of env_ids)."""
         k = len(self.config.colors)
-        num, dev = len(env_ids), self.control.env.device
-        self.color[env_ids] = torch.randint(0, k, (num,), device=dev)
+        num = len(env_ids)
+        self.color[env_ids] = self._randint(k, num)
         force_color = getattr(self, "force_color", None)
         if force_color is not None and force_color >= 0:
             self.color[env_ids] = int(force_color)
         self.others_on[env_ids] = False
         if k < 2:
             return
-        root = self.control.env.simulator.get_root_state()
-        center = root.root_pos[env_ids, :2]
-        target = self.control._tar_pos[env_ids, :2]
+        target = self.control.tar_pos[env_ids, :2]
         lo = max(self.config.tar_dist_min, self.control.config.tar_proximity_threshold)
         hi = max(self.config.tar_dist_max, lo)
         placed = [target]
         for slot in range(k):
-            on = (torch.rand(num, device=dev) < self.config.distractor_prob) & (
+            on = (self._rand(num) < self.config.distractor_prob) & (
                 self.color[env_ids] != slot
             )
             # A few tries at a spot clear of every ball already down.
             best = None
             for _ in range(8):
-                dist = lo + torch.rand(num, device=dev) * (hi - lo)
-                ang = torch.rand(num, device=dev) * 2 * math.pi
+                dist = lo + self._rand(num) * (hi - lo)
+                ang = self._rand(num) * 2 * math.pi
                 cand = center + torch.stack([dist * torch.cos(ang), dist * torch.sin(ang)], -1)
                 cand = self._clamp_to_room(cand, env_ids)
                 clear = torch.stack(
@@ -341,9 +387,9 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         if len(env_ids) == 0:
             return
         old = self.color[env_ids]
-        old_xy = self.control._tar_pos[env_ids, :2].clone()
+        old_xy = self.control.tar_pos[env_ids, :2].clone()
         new_xy = self.others_pos[env_ids, slots]
-        self.control._tar_pos[env_ids, :2] = new_xy
+        self.control.tar_pos[env_ids, :2] = new_xy
         self.others_pos[env_ids, old] = old_xy
         self.others_on[env_ids, old] = self.present[env_ids]
         self.others_on[env_ids, slots] = False
@@ -352,22 +398,13 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         self._tar_vel[env_ids] = 0.0
         self.control._update_target_heights(env_ids)
 
-    def _room_bounds(self):
+    def _room_bounds(self) -> Optional[Tensor]:
         """[N, 4] (x_lo, x_hi, y_lo, y_hi) of each env's room floor, or None.
 
         With SimulatorConfig.rooms every ball stays inside its own room,
         a ball-width in from the edge.
         """
-        env = self.control.env
-        centers = getattr(env, "room_centers", None)
-        if centers is None:
-            return None
-        hx, hy = env.simulator.config.rooms.half_extent
-        m = 0.3
-        return torch.stack(
-            [centers[:, 0] - hx + m, centers[:, 0] + hx - m,
-             centers[:, 1] - hy + m, centers[:, 1] + hy - m], dim=-1
-        )
+        return self._world.room_bounds(0.3)
 
     def _clamp_to_room(self, xy: Tensor, env_ids: Tensor) -> Tensor:
         bounds = self._room_bounds()
@@ -391,7 +428,7 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         throw has one -- and every other slot is that colour's distractor.
         """
         slots = []
-        target = self.control._tar_pos[:, :2]
+        target = self.control.tar_pos[:, :2]
         for i, name in enumerate(self.config.colors):
             wanted = self.color == i
             xy = torch.where(wanted.unsqueeze(-1), target, self.others_pos[:, i])
@@ -401,72 +438,71 @@ class BallChaseCommandSource(RandomTargetCommandSource):
 
     def _sample_velocity(self, env_ids: Tensor) -> None:
         num = len(env_ids)
-        device = self.control.env.device
-        speed = self.config.ball_speed_min + torch.rand(num, device=device) * max(
+        speed = self.config.ball_speed_min + self._rand(num) * max(
             self.config.ball_speed_max - self.config.ball_speed_min, 0.0
         )
-        angle = torch.rand(num, device=device) * 2 * torch.pi
+        angle = self._rand(num) * 2 * torch.pi
         self._tar_vel[env_ids, 0] = speed * torch.cos(angle)
         self._tar_vel[env_ids, 1] = speed * torch.sin(angle)
 
-    def _advance_ball(self) -> None:
+    def _advance_ball(self, state: RobotState) -> None:
         """Integrate the moving ball one control step; sometimes change course."""
         control = self.control
+        inputs = control.inputs
         if self.config.ball_turn_mean_sec > 0:
-            p = control.env.dt / self.config.ball_turn_mean_sec
-            turn = torch.rand(control.env.num_envs, device=control.env.device) < p
+            p = inputs.dt / self.config.ball_turn_mean_sec
+            turn = self._rand(inputs.num_envs) < p
             ids = turn.nonzero(as_tuple=False).flatten()
             if len(ids) > 0:
                 self._sample_velocity(ids)
                 self._tar_vel[ids] *= self.present[ids].float().unsqueeze(-1)
                 self.plan_id[ids] += 1   # the dog must re-solve its intercept
-        control._tar_pos[:, :2] += self._tar_vel * control.env.dt
+        control.tar_pos[:, :2] += self._tar_vel * inputs.dt
         leash = self.config.leash_m
         if leash is None:
             leash = self.config.tar_dist_max
         if leash > 0:
-            root = control.env.simulator.get_root_state()
             gone = (
                 torch.linalg.norm(
-                    control._tar_pos[:, :2] - root.root_pos[:, :2], dim=-1
+                    control.tar_pos[:, :2] - state.root_pos[:, :2], dim=-1
                 )
                 > leash
             )
             ids = gone.nonzero(as_tuple=False).flatten()
             if len(ids) > 0:
-                self._set_random_target(ids)
+                self._throw_from(ids, state)
         if self._target_bounds is not None:
             x_min, x_max, y_min, y_max = self._target_bounds
-            pos = control._tar_pos
+            pos = control.tar_pos
             for axis, (lo, hi) in enumerate(((x_min, x_max), (y_min, y_max))):
                 out = (pos[:, axis] < lo) | (pos[:, axis] > hi)
                 self._tar_vel[out, axis] = -self._tar_vel[out, axis]
                 pos[:, axis] = pos[:, axis].clamp(lo, hi)
         rooms = self._room_bounds()
         if rooms is not None:
-            pos = control._tar_pos
+            pos = control.tar_pos
             for axis in (0, 1):
                 lo, hi = rooms[:, 2 * axis], rooms[:, 2 * axis + 1]
                 out = (pos[:, axis] < lo) | (pos[:, axis] > hi)
                 self._tar_vel[out, axis] = -self._tar_vel[out, axis]
                 pos[:, axis] = torch.maximum(torch.minimum(pos[:, axis], hi), lo)
         control._update_target_heights(
-            torch.arange(control.env.num_envs, device=control.env.device)
+            torch.arange(inputs.num_envs, device=inputs.device)
         )
 
-    def step(self) -> None:
+    def advance(self, state: RobotState) -> None:
         # Timeout re-throw (the base class' behaviour).
-        super().step()
+        super().advance(state)
         if self.config.moving:
-            self._advance_ball()
+            self._advance_ball(state)
 
         self.steps_since_throw += 1
         asked = self.rethrow_requested.nonzero(as_tuple=False).flatten()
         if len(asked) > 0:
             self.steps_since_throw[asked] = 0
-            self._set_random_target(asked)
+            self._throw_from(asked, state)
         rng = self.control.distance_to_target()
-        self._report(rng)
+        self._report(rng, state)
         # A question is not a chase, and a ball that is not there cannot be
         # caught: both end by being answered instead.
         caught = (
@@ -483,20 +519,18 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         self._report_catch_steps.extend(self.steps_since_throw[ids].tolist())
         self._report_catches += len(ids)
         self.steps_since_throw[ids] = 0
-        self._set_random_target(ids)
+        self._throw_from(ids, state)
 
-    def _accumulate_efficiency(self, rate: Tensor, sane: Tensor) -> None:
+    def _accumulate_efficiency(self, rate: Tensor, sane: Tensor, state: RobotState) -> None:
         """How much of the dog's motion actually shortens the gap, by bearing.
 
         High speed with a low closing rate means it is running hard in the
         wrong direction -- arcing toward the ball rather than pivoting and
         then sprinting. Speed alone cannot tell those apart.
         """
-        env = self.control.env
-        root = env.simulator.get_root_state()
-        speed = root.root_vel[:, :2].norm(dim=-1)
-        delta = self.control._tar_pos[:, :2] - root.root_pos[:, :2]
-        heading = rotations.calc_heading(root.root_rot, True)
+        speed = state.root_vel[:, :2].norm(dim=-1)
+        delta = self.control.tar_pos[:, :2] - state.root_pos[:, :2]
+        heading = rotations.calc_heading(state.root_rot, True)
         goal_heading = torch.atan2(delta[:, 1], delta[:, 0])
         bearing = torch.rad2deg(
             torch.atan2(
@@ -512,10 +546,11 @@ class BallChaseCommandSource(RandomTargetCommandSource):
                 self._eff_spd[i] += float(speed[m].sum())
                 self._eff_n[i] += int(m.sum())
 
-    def _report(self, rng: Tensor) -> None:
+    def _report(self, rng: Tensor, state: RobotState) -> None:
         every = self.config.report_every_steps
         if every <= 0:
             return
+        dt = self.control.inputs.dt
         self._report_steps += 1
         self._report_range_sum += float(rng.mean())
         # Closing speed: how fast the gap to the ball is actually shrinking.
@@ -523,8 +558,8 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         # time", and a dog merely moving cannot fake it. Re-throws are
         # dropped: a respawn jumps the range and would read as a huge
         # negative closing rate.
-        if self._report_prev_range is not None:
-            rate = (self._report_prev_range - rng) / self.control.env.dt
+        if self._report_have_prev:
+            rate = (self._report_prev_range - rng) / dt
             sane = rate.abs() < 10.0
             if bool(sane.any()):
                 self._report_closing_sum += float(rate[sane].mean())
@@ -533,15 +568,16 @@ class BallChaseCommandSource(RandomTargetCommandSource):
                 if bool(m.any()):
                     self._report_band_sum[i] += float(rate[m].sum())
                     self._report_band_n[i] += int(m.sum())
-            self._accumulate_efficiency(rate, sane)
-        self._report_prev_range = rng.clone()
+            self._accumulate_efficiency(rate, sane, state)
+        self._report_prev_range.copy_(rng)
+        self._report_have_prev = True
         if self._report_steps < every:
             return
-        n_env = self.control.env.num_envs
-        secs = self._report_steps * self.control.env.dt
+        n_env = self.control.inputs.num_envs
+        secs = self._report_steps * dt
         per_min = self._report_catches / max(secs, 1e-6) / n_env * 60.0
         ttc = self._report_catch_steps
-        ttc_s = (sum(ttc) / len(ttc) * self.control.env.dt) if ttc else float("nan")
+        ttc_s = (sum(ttc) / len(ttc) * dt) if ttc else float("nan")
         print(
             f"[ball-chase] {self._report_catches} catches in {secs:.0f}s x "
             f"{n_env} dogs ({per_min:.1f}/min/dog), mean range "
@@ -586,31 +622,24 @@ class BallChaseCommandSource(RandomTargetCommandSource):
         dataset built from it would be mostly standing still.
         """
         num = len(env_ids)
-        device = self.control.env.device
+        device = self.control.inputs.device
+        tar_pos = self.control.tar_pos
         lo = max(self.config.tar_dist_min, self.control.config.tar_proximity_threshold)
-        dist = lo + torch.rand(num, device=device) * max(
-            self.config.tar_dist_max - lo, 0.0
-        )
-        angle = torch.rand(num, device=device) * 2 * torch.pi
+        dist = lo + self._rand(num) * max(self.config.tar_dist_max - lo, 0.0)
+        angle = self._rand(num) * 2 * torch.pi
 
         local = torch.zeros(num, 3, device=device)
         local[:, 0] = dist * torch.cos(angle)
         local[:, 1] = dist * torch.sin(angle)
         heading_rot = rotations.calc_heading_quat(root_rot, w_last=True)
         world = rotations.quat_rotate(heading_rot, local, w_last=True)
-        self.control._tar_pos[env_ids, :2] = root_pos[:, :2] + world[:, :2]
+        tar_pos[env_ids, :2] = root_pos[:, :2] + world[:, :2]
 
         if self._target_bounds is not None:
             x_min, x_max, y_min, y_max = self._target_bounds
-            self.control._tar_pos[env_ids, 0] = self.control._tar_pos[
-                env_ids, 0
-            ].clamp(x_min, x_max)
-            self.control._tar_pos[env_ids, 1] = self.control._tar_pos[
-                env_ids, 1
-            ].clamp(y_min, y_max)
-        self.control._tar_pos[env_ids, :2] = self._clamp_to_room(
-            self.control._tar_pos[env_ids, :2], env_ids
-        )
+            tar_pos[env_ids, 0] = tar_pos[env_ids, 0].clamp(x_min, x_max)
+            tar_pos[env_ids, 1] = tar_pos[env_ids, 1].clamp(y_min, y_max)
+        tar_pos[env_ids, :2] = self._clamp_to_room(tar_pos[env_ids, :2], env_ids)
         self.control._update_target_heights(env_ids)
 
 
@@ -681,7 +710,9 @@ class MaskedMimicGoalControlConfig(MaskedMimicSteeringControlConfig):
     target implies -- shrinks to nothing.
 
     Attributes:
-        target_component: Key of the TargetControl holding the ball.
+        target_component: Key of the TargetControl holding the ball. Kept
+            for older bundles: the ball is the chase world's "ball" (the
+            one TargetControl a BallChaseCommandSource is built in).
         stop_distance: How far short of the ball to aim. Default 0: aim AT the
             ball and let the two-foot success radius be tripped on the way in.
             Aiming at the boundary asks the dog to stop exactly on the
@@ -960,6 +991,36 @@ class MaskedMimicGoalControlConfig(MaskedMimicSteeringControlConfig):
     pose_rotations: bool = True
 
 
+@dataclass
+class GoalConditioning:
+    """The six global-target names MaskedMimic is conditioned on, as values.
+
+    What the demonstrator (or a driver on top of it) hands the prior in one
+    step; the recorder's action label is made from it
+    (``lerobot_recorder.masked_targets``). ``ref_pos`` [N, steps, bodies, 3]
+    and ``ref_rot`` [.., 4] cover every body (the masks pick the
+    conditioned ones), ``time_offsets`` [N, steps] are seconds left.
+    """
+
+    ref_pos: Tensor
+    ref_rot: Tensor
+    target_times: Tensor
+    time_offsets: Tensor
+    target_poses_masks: Tensor
+    target_bodies_masks: Tensor
+
+    def clone(self) -> "GoalConditioning":
+        return GoalConditioning(
+            *(getattr(self, f.name).clone() for f in fields(self))
+        )
+
+    def copy_(self, other: "GoalConditioning") -> "GoalConditioning":
+        """Write ``other`` into these tensors in place."""
+        for f in fields(self):
+            getattr(self, f.name).copy_(getattr(other, f.name))
+        return self
+
+
 class MaskedMimicGoalControl(MaskedMimicSteeringControl):
     """Base-link targets that say "be at the ball, facing it, by then".
 
@@ -978,12 +1039,27 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
     It is never told to finish turning BEFORE running. That sequencing is what
     the bearing gates would add, and they are off by default because they were
     measured and did not deliver it.
+
+    Lifecycle (``control/base.py``): ``advance`` latches the robot state the
+    env read, looks (belief), answers, keeps the reference clock in range and
+    composes this step's conditioning into registry slots; ``publish`` hands
+    those slots out with the parent's ``mimic.*`` names. Everything that
+    used to read the simulator reads the latched state; the ball, the eye
+    and the cameras come from the chase world (``chase_world.py``). Registers
+    as the chase world's ``goal``.
     """
 
     config: MaskedMimicGoalControlConfig
 
-    def __init__(self, config: MaskedMimicGoalControlConfig, env):
-        super().__init__(config, env)
+    def __init__(self, config: MaskedMimicGoalControlConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        self._world = ChaseWorld.of(inputs)
+        self._world.register("goal", self)
+        n, dev = inputs.num_envs, inputs.device
+        steps = config.num_masked_future_steps
+        add, constant = self.state.add, self.state.constant
+        k = self.num_conditionable_bodies
+
         # There is ONE target: the torso, at the ball, by the deadline.
         #
         # MaskedMimic's five conditioning slots are a property of the trained
@@ -992,169 +1068,247 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         # them means retraining. All this task can do is refuse to use them:
         # every slot but one is masked out of the attention mask AND of the
         # pose features, so nothing downstream sees more than a single target.
-        self._visible = min(
-            max(int(config.visible_targets), 1), config.num_masked_future_steps
+        self._visible = min(max(int(config.visible_targets), 1), steps)
+        poses_row = torch.zeros(steps, dtype=torch.bool, device=dev)
+        poses_row[-self._visible:] = True
+        bodies_row = torch.zeros(steps, k, 2, dtype=torch.bool, device=dev)
+        bodies_row[-self._visible:, self._root_cond_idx, 0] = True  # translation
+        if config.condition_rotation:
+            bodies_row[-self._visible:, self._root_cond_idx, 1] = True  # rotation
+        self._base_bodies_row = constant("goal_base_bodies_row", bodies_row.view(-1))
+        # The published conditioning (composed each step; the masks reset to
+        # the base layout above).
+        self.mm_poses_masks = add("mm_poses_masks", (steps,), torch.bool, poses_row)
+        self.mm_bodies_masks = add(
+            "mm_bodies_masks", (steps * k * 2,), torch.bool, self._base_bodies_row
         )
-        self.masked_mimic_target_poses_masks[:] = False
-        self.masked_mimic_target_poses_masks[:, -self._visible:] = True
-        bodies = self.masked_mimic_target_bodies_masks.view(
-            env.num_envs, config.num_masked_future_steps, -1
+        identity = self._identity_quat.cpu()
+        self.mm_ref_pos = add("mm_ref_pos", (steps, self._num_bodies, 3), torch.float, 0.0)
+        self.mm_ref_rot = add(
+            "mm_ref_rot", (steps, self._num_bodies, 4), torch.float,
+            identity.expand(steps, self._num_bodies, 4),
         )
-        bodies[:, :-self._visible, :] = False
+        self.mm_time_offsets = add("mm_time_offsets", (steps,), torch.float, 0.0)
+        self.mm_target_times = add("mm_target_times", (steps,), torch.float, 0.0)
+        self._marker_target_pos = add("marker_target_pos", (steps, 3), torch.float, 0.0)
+        # This step's and the previous step's DEMONSTRATOR conditioning (the
+        # recorder labels with the previous one, as the fork did), in the
+        # registry: snapshot and restore carry them.
+        self._demo = self._conditioning_slots("demo")
+        self._prev = self._conditioning_slots("prev")
+        self._have_demo = False
+        self._have_prev = False
+
+        # The latched robot measurement (reset_rows / advance): everything
+        # that read the simulator's root state reads this.
+        self._root_pos = add("root_pos", (3,), torch.float, 0.0)
+        self._root_rot = add("root_rot", (4,), torch.float, identity)
+        self._root_vel = add("root_vel", (3,), torch.float, 0.0)
+        self._root_ang_vel = add("root_ang_vel", (3,), torch.float, 0.0)
+        self._body_pos = add("body_pos", (self._num_bodies, 3), torch.float, 0.0)
 
         # Absolute deadline per env, in elapsed seconds. Set once per throw
         # and then counted DOWN -- see _lead_times.
-        self._deadline = torch.zeros(env.num_envs, device=env.device)
+        self._deadline = add("deadline", (), torch.float, 0.0)
         # Which throw the deadline belongs to (-1: none yet). Keyed to the
         # throw, not the ball's position, so a moving ball does not restart
         # the deadline every step.
-        self._deadline_plan = torch.full(
-            (env.num_envs,), -1, dtype=torch.long, device=env.device
-        )
+        self._deadline_plan = add("deadline_plan", (), torch.long, -1)
         # Where the ball was predicted to be at the deadline, as solved when
         # the plan was issued. Kept for readouts; the live target is
         # _target_xy(), which re-evaluates the prediction from the current
-        # ball measurement every step (identical in the sim, better on a
-        # robot whose estimate improves as it closes).
-        self._intercept_xy = torch.zeros(env.num_envs, 2, device=env.device)
+        # ball measurement every step.
+        self._intercept_xy = add("intercept_xy", (2,), torch.float, 0.0)
 
         # --- belief state (unprivileged mode; inert when fov_deg == 0) ---
         # Is the ball in view RIGHT NOW. Privileged mode pins this True.
-        self._ball_seen = torch.full(
-            (env.num_envs,), not self._unprivileged(), dtype=torch.bool,
-            device=env.device,
-        )
+        privileged = not self._unprivileged()
+        self._ball_seen = add("ball_seen", (), torch.bool, privileged)
         # Is it inside the camera / eye window this step. Differs from
         # _ball_seen only while the eye is widening its view after the ball
         # slipped out of a zoomed window: the dog still believes, but does
         # not see. The recorder's ball_visible label is this.
-        self._ball_in_view = self._ball_seen.clone()
+        self._ball_in_view = add("ball_in_view", (), torch.bool, privileged)
         # The last sighting, carried forward at its measured velocity. This
         # -- not the live ball -- is what the dog chases, so a belief held
         # past the moment of sight is dead reckoning, never a peek.
-        self._held_xy = torch.zeros(env.num_envs, 2, device=env.device)
-        self._held_vel = torch.zeros(env.num_envs, 2, device=env.device)
+        self._held_xy = add("held_xy", (2,), torch.float, 0.0)
+        self._held_vel = add("held_vel", (2,), torch.float, 0.0)
         # Heading (world yaw) the current sweep leg is turning towards.
-        self._sweep_heading = torch.zeros(env.num_envs, device=env.device)
-        # Which way to sweep: +1 left, -1 right. Set to the side the ball
-        # was last seen leaving on.
-        self._search_sign = torch.ones(env.num_envs, device=env.device)
+        self._sweep_heading = add("sweep_heading", (), torch.float, 0.0)
+        # Which way to sweep: +1 left, -1 right.
+        self._search_sign = add("search_sign", (), torch.float, 1.0)
         # Bearing at the last honest sighting -- which side it was on when it
         # was last actually visible. Not the bearing at the moment of loss:
         # a catch re-throws the ball before the next look, so that reading
         # would be of the NEW ball and would leak its position into the
         # search direction.
-        self._last_bearing = torch.zeros(env.num_envs, device=env.device)
+        self._last_bearing = add("last_bearing", (), torch.float, 0.0)
         self._lean_warned = False
         # Bumped whenever the BELIEF changes (acquired / lost). The deadline
         # is keyed to this as well as to the ball's plan id, so acquiring the
         # ball re-plans immediately instead of finishing the search leg.
-        self._epoch = torch.zeros(
-            env.num_envs, dtype=torch.long, device=env.device
-        )
-        self._deadline_epoch = torch.full(
-            (env.num_envs,), -1, dtype=torch.long, device=env.device
-        )
+        self._epoch = add("epoch", (), torch.long, 0)
+        self._deadline_epoch = add("deadline_epoch", (), torch.long, -1)
         self._sight_steps = 0
         self._sight_seen = 0
-        self._blind_run = torch.zeros(
-            env.num_envs, dtype=torch.long, device=env.device
-        )
+        self._blind_run = add("blind_run", (), torch.long, 0)
         self._blind_spans = []
         # The answer to this throw's question: ANSWER_NONE / YES / NO, when
         # it was given, how far the dog has turned blind looking for it, and
         # which throw it belongs to.
-        n, dev = env.num_envs, env.device
-        self._answer = torch.zeros(n, dtype=torch.long, device=dev)
-        self._answer_at = torch.zeros(n, device=dev)
-        self._blind_turn = torch.zeros(n, device=dev)
-        self._prev_heading = torch.zeros(n, device=dev)
-        self._answer_throw = torch.full((n,), -1, dtype=torch.long, device=dev)
+        self._answer = add("answer", (), torch.long, ANSWER_NONE)
+        self._answer_at = add("answer_at", (), torch.float, 0.0)
+        self._blind_turn = add("blind_turn", (), torch.float, 0.0)
+        self._prev_heading = add("prev_heading", (), torch.float, 0.0)
+        self._answer_throw = add("answer_throw", (), torch.long, -1)
         # Pose commands: where the pose goes, which way it faces, when it began.
-        self._pose_anchor_xy = torch.zeros(n, 2, device=dev)
-        self._pose_anchor_heading = torch.zeros(n, device=dev)
-        self._pose_start = torch.zeros(n, device=dev)
+        self._pose_anchor_xy = add("pose_anchor_xy", (2,), torch.float, 0.0)
+        self._pose_anchor_heading = add("pose_anchor_heading", (), torch.float, 0.0)
+        self._pose_start = add("pose_start", (), torch.float, 0.0)
         # Which segment the anchor was taken for (-1: none yet this throw).
-        self._pose_anchor_seg = torch.full((n,), -1, dtype=torch.long, device=dev)
+        self._pose_anchor_seg = add("pose_anchor_seg", (), torch.long, -1)
         # Stand up before whatever comes next: until this time the trunk is
-        # held at standing height (see populate_context).
-        self._stand_until = torch.zeros(n, device=dev)
-        self._was_pose = torch.zeros(n, dtype=torch.bool, device=dev)
+        # held at standing height (see _compose).
+        self._stand_until = add("stand_until", (), torch.float, 0.0)
+        self._was_pose = add("was_pose", (), torch.bool, False)
         self._pose_segments = None
         # What each pose throw came out as, judged over its hold (_judge_pose).
-        self._pose_asked = torch.full((n,), -1, dtype=torch.long, device=dev)
-        self._pose_hold_steps = torch.zeros(n, device=dev)
-        self._pose_paws_sum = torch.zeros(n, device=dev)
-        self._pose_pitch_sum = torch.zeros(n, device=dev)
+        self._pose_asked = add("pose_asked", (), torch.long, -1)
+        self._pose_hold_steps = add("pose_hold_steps", (), torch.float, 0.0)
+        self._pose_paws_sum = add("pose_paws_sum", (), torch.float, 0.0)
+        self._pose_pitch_sum = add("pose_pitch_sum", (), torch.float, 0.0)
         # (front paws, nose-up, trunk height) at the start and end of the hold.
-        self._pose_first = torch.zeros(n, 3, device=dev)
-        self._pose_last = torch.zeros(n, 3, device=dev)
+        self._pose_first = add("pose_first", (3,), torch.float, 0.0)
+        self._pose_last = add("pose_last", (3,), torch.float, 0.0)
         # Lowest nose-up and trunk height over the hold: a fall shows here.
-        self._pose_low = torch.full((n, 2), 1e3, device=dev)
+        self._pose_low = add("pose_low", (2,), torch.float, 1e3)
         # How it looked at the end of each stage of its chain, for the report.
-        self._pose_prev_stage = torch.full((n,), -2, dtype=torch.long, device=dev)
+        self._pose_prev_stage = add("pose_prev_stage", (), torch.long, -2)
         self._pose_path = [[] for _ in range(n)]
         self._pose_tally = {}
-        self._pose_base_mask = None
+        self._pose_mask_dirty = False
+        self._pose_row = None
+    def _conditioning_slots(self, prefix: str) -> GoalConditioning:
+        """Registry slots shaped like the published conditioning."""
+        add = self.state.add
+        steps = self.config.num_masked_future_steps
+        bodies = self._num_bodies
+        width = steps * self.num_conditionable_bodies * 2
+        identity = self._identity_quat.cpu().expand(steps, bodies, 4)
+        return GoalConditioning(
+            ref_pos=add(f"{prefix}_ref_pos", (steps, bodies, 3), torch.float, 0.0),
+            ref_rot=add(f"{prefix}_ref_rot", (steps, bodies, 4), torch.float, identity),
+            target_times=add(f"{prefix}_target_times", (steps,), torch.float, 0.0),
+            time_offsets=add(f"{prefix}_time_offsets", (steps,), torch.float, 0.0),
+            target_poses_masks=add(f"{prefix}_poses_masks", (steps,), torch.bool, False),
+            target_bodies_masks=add(f"{prefix}_bodies_masks", (width,), torch.bool, False),
+        )
 
-    def reset(self, env_ids: Tensor) -> None:
-        """Forget the throw's deadline so the first real step re-issues it.
+    @property
+    def _mm(self) -> Optional[GoalConditioning]:
+        """What the demonstrator composed this step (None before the first)."""
+        return self._demo if self._have_demo else None
 
-        The inherited reset calls _lead_times() while progress_buf still holds
-        its PRE-reset value (env.reset zeroes it only after the control
-        components reset). After the R key that value is the 100000000000-step
-        sentinel user_reset() plants: a clock of ~2e9 s, where float32 spacing
-        is 128 s and the whole budget rounds away. Left alone, the deadline is
-        stamped two billion seconds out, the ball re-throw is stamped against
-        the same clock, nothing ever moves the ball again, and the dog ambles
-        at clip-playback pace for the rest of the run. Clearing the anchors
-        here forces a clean restart on the next step, when the clock is zero.
-        """
-        # Look first: otherwise the inherited reset plans this env's first
-        # deadline against a stale belief and the dog opens with a search leg
-        # while the ball sits in front of it.
+    @property
+    def _last_mm(self) -> Optional[GoalConditioning]:
+        """What it composed the step before (None before the second)."""
+        return self._prev if self._have_prev else None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def _latch(self, env_ids: Optional[Tensor], state: RobotState) -> None:
+        """Keep the measured root and body poses (None: every env, a full
+        state; otherwise ``state`` holds those rows)."""
+        super()._latch(env_ids, state)
+        rows = slice(None) if env_ids is None else env_ids
+        self._root_pos[rows] = state.root_pos
+        self._root_rot[rows] = state.root_rot
+        self._root_vel[rows] = state.root_vel
+        self._root_ang_vel[rows] = state.root_ang_vel
+        self._body_pos[rows] = state.rigid_body_pos
+
+    def reset_rows(self, env_ids: Tensor, state: RobotState) -> None:
+        """A fresh plan for ``env_ids``: the registry's clear forgets the
+        throw's deadline (``deadline_plan`` -1), so the first step plans
+        from scratch, then the dog looks before the conditioning is built --
+        otherwise it plans its first deadline against a stale belief and
+        opens with a search leg while the ball sits in front of it."""
+        super().reset_rows(env_ids, state)
+        if len(env_ids) == 0:
+            return
         self._update_belief()
-        super().reset(env_ids)
-        self._deadline[env_ids] = 0.0
-        self._deadline_plan[env_ids] = -1
-        self._deadline_epoch[env_ids] = -1
+        self._compose()
+
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        """Look first, then plan; the ball component has already moved."""
+        # Not the steering harness' advance: its readout reads _command(),
+        # which plans deadlines, and here the dog must look first.
+        logging = MimicControl.advance(self, state)
+        if self._have_demo:
+            self._prev.copy_(self._demo)
+            self._have_prev = True
+        self._latch(None, state)
+        self._update_belief()
+        self._update_answer()
+        if self._initialized:
+            self._wrap_reference_clock()
+            if self.config.report_every_steps > 0:
+                self._accumulate_tracking(state)
+        self._report_sight()
+        self._compose()
+        return logging
+
+    def _wrap_reference_clock(self) -> None:
+        """Keep the reference clock inside its clip.
+
+        The clip is never the objective here, but the ``mimic.*`` names are
+        still read from the motion library at the clip time, which runs past
+        the clip's end once nothing ends the episode with it. Wrapping keeps
+        every lookup in bounds without teleporting the robot (the declared
+        writer, ``PlacedReference.assign``; as the steering harness does).
+        """
+        reference = self.inputs.reference
+        if reference is None or not reference.has_clips:
+            return
+        lengths = reference.lengths(reference.ids).clamp_min(self.inputs.dt)
+        wrapped = reference.times.remainder(lengths)
+        if bool((wrapped != reference.times).any()):
+            all_ids = torch.arange(self.inputs.num_envs, device=self.inputs.device)
+            reference.assign(all_ids, times=wrapped)
+
+    def recorded_conditioning(self) -> Optional[GoalConditioning]:
+        """The demonstrator's conditioning the recorder labels a frame with:
+        the one composed at the previous step (the frame in hand was
+        rendered before this step's update)."""
+        return self._last_mm if self._last_mm is not None else self._mm
+
+    # ------------------------------------------------------------------
+    # Corpus statistics (the steering harness' height fit measures them)
+    # ------------------------------------------------------------------
+
+    def _corpus_stats(self) -> None:
+        reference = self.inputs.reference
+        if self._height_a is None and reference is not None and reference.has_clips:
+            self._measure_height_fit()
 
     def _top_speed(self) -> float:
         """The robot's top speed, measured from the corpus unless configured."""
         if self.config.max_speed is not None:
             return max(float(self.config.max_speed), 1e-6)
         if self._corpus_max_speed is None:
-            self._measure_height_fit()
+            self._corpus_stats()
         return max(self._corpus_max_speed or 1.0, 1e-6)
 
-    def _fractions(self) -> Tensor:
-        """Where each visible slot sits, as a fraction of the remaining
-        distance AND of the remaining time -- so the pace they imply is
-        constant and reachable by construction."""
-        n = self.config.num_masked_future_steps
-        f = torch.ones(n, device=self.env.device)
-        f[-self._visible:] = (
-            torch.arange(1, self._visible + 1, device=self.env.device).float()
-            / self._visible
-        )
-        return f
-
-    def _bearing_gate(self, bearing: Tensor) -> Tensor:
-        """1 when the dog is pointed at the ball, 0 when it is behind.
-
-        bearing in RADIANS. Scales the position target and the run term of the
-        deadline together, so the two never disagree about whether the dog is
-        pivoting or running.
-
-        Returns all ones when disabled, which is the default -- see
-        position_gate_full_deg for the measurements that turned it off.
-        """
-        full = self.config.position_gate_full_deg
-        zero = self.config.position_gate_zero_deg
-        if zero <= full:
-            return torch.ones_like(bearing)
-        deg = torch.rad2deg(bearing.abs())
-        return ((zero - deg) / (zero - full)).clamp(0.0, 1.0)
+    def _top_yaw(self) -> float:
+        """Top yaw rate, measured from the corpus unless configured."""
+        if self.config.max_yaw_rate is not None:
+            return max(float(self.config.max_yaw_rate), 1e-6)
+        if self._corpus_max_yaw is None:
+            self._corpus_stats()
+        return max(self._corpus_max_yaw or 1.0, 1e-6)
 
     def _search_yaw(self) -> float:
         """Yaw rate to budget a SEARCH leg at, in rad/s.
@@ -1169,22 +1323,46 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         )
         return min(rate, self._top_yaw())
 
-    def _top_yaw(self) -> float:
-        """Top yaw rate, measured from the corpus unless configured."""
-        if self.config.max_yaw_rate is not None:
-            return max(float(self.config.max_yaw_rate), 1e-6)
-        if self._corpus_max_yaw is None:
-            self._measure_height_fit()
-        return max(self._corpus_max_yaw or 1.0, 1e-6)
+    def _fractions(self) -> Tensor:
+        """Where each visible slot sits, as a fraction of the remaining
+        distance AND of the remaining time -- so the pace they imply is
+        constant and reachable by construction."""
+        n = self.config.num_masked_future_steps
+        f = torch.ones(n, device=self.inputs.device)
+        f[-self._visible:] = (
+            torch.arange(1, self._visible + 1, device=self.inputs.device).float()
+            / self._visible
+        )
+        return f
+
+    def _bearing_gate(self, bearing: Tensor) -> Tensor:
+        """1 when the dog is pointed at the ball, 0 when it is behind.
+
+        bearing in RADIANS. Scales the position target and the run term of the
+        deadline together, so the two never disagree about whether the dog is
+        pivoting or running. All ones when disabled, the default -- see
+        position_gate_full_deg for the measurements that turned it off.
+        """
+        full = self.config.position_gate_full_deg
+        zero = self.config.position_gate_zero_deg
+        if zero <= full:
+            return torch.ones_like(bearing)
+        deg = torch.rad2deg(bearing.abs())
+        return ((zero - deg) / (zero - full)).clamp(0.0, 1.0)
+
+    # ------------------------------------------------------------------
+    # The ball (the chase world's "ball": a TargetControl)
+    # ------------------------------------------------------------------
+
+    def _ball(self):
+        return self._world.peer("ball")
 
     def _goal_xy(self) -> Tensor:
         """The ball's CURRENT planar position (catch test, readouts)."""
-        target = self.env.control_manager.components[self.config.target_component]
-        return target._tar_pos[:, :2]
+        return self._ball().tar_pos[:, :2]
 
     def _ball_source(self):
-        target = self.env.control_manager.components[self.config.target_component]
-        return target.command_source
+        return self._ball().command_source
 
     def _ball_vel(self) -> Tensor:
         """Planar ball velocity; zeros for a static ball or a plain source."""
@@ -1198,8 +1376,14 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         pid = getattr(self._ball_source(), "plan_id", None)
         if pid is None:
             # Plain sources never re-throw on their own; treat as one plan.
-            return torch.zeros(self.env.num_envs, dtype=torch.long, device=self.env.device)
+            return torch.zeros(
+                self.inputs.num_envs, dtype=torch.long, device=self.inputs.device
+            )
         return pid
+
+    def _now(self) -> Tensor:
+        """Elapsed seconds per env (the episode clock)."""
+        return self.inputs.clock.progress_buf.float() * self.inputs.dt
 
     # ------------------------------------------------------------------
     # Sight and belief
@@ -1211,19 +1395,17 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
 
     def _bearing_to(self, xy: Tensor) -> Tensor:
         """Signed bearing to a planar point, in the robot's heading frame."""
-        root_state = self.env.simulator.get_root_state()
-        delta = xy - root_state.root_pos[:, :2]
-        heading = rotations.calc_heading(root_state.root_rot, True)
+        delta = xy - self._root_pos[:, :2]
+        heading = rotations.calc_heading(self._root_rot, True)
         to = torch.atan2(delta[:, 1], delta[:, 0])
         return torch.atan2(torch.sin(to - heading), torch.cos(to - heading))
 
     def _eye_xy(self) -> Tensor:
         """Where the camera is: ahead of the root by sight_forward_m."""
-        root_state = self.env.simulator.get_root_state()
-        eye = root_state.root_pos[:, :2]
+        eye = self._root_pos[:, :2]
         if self.config.sight_forward_m == 0.0:
             return eye
-        heading = rotations.calc_heading(root_state.root_rot, True)
+        heading = rotations.calc_heading(self._root_rot, True)
         forward = torch.stack([torch.cos(heading), torch.sin(heading)], dim=-1)
         return eye + forward * self.config.sight_forward_m
 
@@ -1233,44 +1415,41 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         See camera_eye.project_to_camera. The ball is drawn resting on the
         ground, so its centre is the target height plus the marker offset.
         """
-        from protomotions.envs.control.camera_eye import project_to_camera
-
-        target = self.env.control_manager.components[self.config.target_component]
-        return self._image_of(target._tar_pos[:, :2])
+        return self._image_of(self._goal_xy())
 
     def _image_of(self, xy: Tensor):
         """_ball_image for a ball resting at planar xy (any colour's)."""
         from protomotions.envs.control.camera_eye import project_to_camera
 
-        target = self.env.control_manager.components[self.config.target_component]
-        ball = target._tar_pos.clone()
+        target = self._ball()
+        ball = target.tar_pos.clone()
         ball[:, :2] = xy
         ball[:, 2] += getattr(target.config, "marker_z_offset", 0.0)
-        root = self.env.simulator.get_root_state()
         return project_to_camera(
-            ball, root.root_pos, root.root_rot, self.config.sight_forward_m,
+            ball, self._root_pos, self._root_rot, self.config.sight_forward_m,
             self.config.fov_deg, self.config.sight_aspect,
             lens_up_m=self.config.sight_up_m,
         )
+
+    def _eye(self):
+        """The chase world's eye, when this config looks through one."""
+        if not self.config.eye_component:
+            return None
+        return self._world.peer("eye")
 
     def _in_view(self) -> Tensor:
         """Is the ball inside the forward cone (and close enough to see).
 
         With sight_aspect set this is the camera itself (or the eye's window
         inside it): see _ball_image. The wedge below is the fallback.
-
-        Measured from the LENS. Yaw only: body pitch and roll tilt the real
-        frustum and this does not follow them, which is the residual ~0.5% of
-        frames where the ball is on screen and this says otherwise. That
-        direction is harmless -- the dog searches for something it could have
-        seen -- unlike the reverse.
+        Measured from the LENS.
         """
         delta = self._goal_xy() - self._eye_xy()
         if self.config.sight_aspect > 0:
             u, v, depth, tan_h, tan_v = self._ball_image()
             radius = self.config.ball_radius_m
-            if self.config.eye_component:
-                eye = self.env.control_manager.components[self.config.eye_component]
+            eye = self._eye()
+            if eye is not None:
                 seen = eye.contains(u, v, depth, radius, tan_h, tan_v)
             else:
                 from protomotions.envs.control.camera_eye import window_contains
@@ -1281,8 +1460,7 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
                 )
             seen = seen & self._unoccluded(u, v, depth, tan_h, tan_v)
         else:
-            root_state = self.env.simulator.get_root_state()
-            heading = rotations.calc_heading(root_state.root_rot, True)
+            heading = rotations.calc_heading(self._root_rot, True)
             to = torch.atan2(delta[:, 1], delta[:, 0])
             bearing = torch.atan2(
                 torch.sin(to - heading), torch.cos(to - heading)
@@ -1309,14 +1487,12 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         if not bool(pending.any()):
             return
         radius = self.config.ball_radius_m
-        eye = (
-            self.env.control_manager.components[self.config.eye_component]
-            if self.config.eye_component else None
-        )
+        eye = self._eye()
         from protomotions.envs.control.camera_eye import window_contains
 
-        best = torch.full((self.env.num_envs,), -1, dtype=torch.long, device=self.env.device)
-        best_u = torch.full((self.env.num_envs,), float("inf"), device=self.env.device)
+        n, dev = self.inputs.num_envs, self.inputs.device
+        best = torch.full((n,), -1, dtype=torch.long, device=dev)
+        best_u = torch.full((n,), float("inf"), device=dev)
         for slot, (_, _, xy, shown) in enumerate(source.marker_slots()):
             u, v, depth, tan_h, tan_v = self._image_of(xy)
             if eye is not None:
@@ -1335,8 +1511,8 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         ids = swap.nonzero(as_tuple=False).flatten()
         source.retarget(ids, best[ids])
         source.locked |= found
-        self._held_xy = torch.where(
-            found.unsqueeze(-1), self._goal_xy(), self._held_xy
+        self._held_xy.copy_(
+            torch.where(found.unsqueeze(-1), self._goal_xy(), self._held_xy)
         )
 
     def _unoccluded(self, u: Tensor, v: Tensor, depth: Tensor, tan_h: float, tan_v: float) -> Tensor:
@@ -1346,30 +1522,28 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         pixel and compares it with the ball's own distance. Balls off the
         frame (a sliver at the edge) and frames without depth pass.
         """
-        n = self.env.num_envs
-        yes = torch.ones(n, dtype=torch.bool, device=self.env.device)
+        n = self.inputs.num_envs
+        yes = torch.ones(n, dtype=torch.bool, device=self.inputs.device)
         if not self.config.sight_camera:
             return yes
-        dist = self.env.simulator.get_camera_images("distance_to_camera").get(
+        dist = self._world.camera_images("distance_to_camera").get(
             self.config.sight_camera
         )
         if dist is None:
             # Say so: silently skipping this is "the ball behind the box is
             # seen" with nothing to show for it.
-            if not getattr(self, "_depth_warned", False):
-                print(
-                    f"[chase-vision] sight_camera '{self.config.sight_camera}' "
-                    "renders no distance_to_camera -- occlusion is NOT tested.",
-                    flush=True,
-                )
-                self._depth_warned = True
+            self._world.warn_once(
+                "depth",
+                f"[chase-vision] sight_camera '{self.config.sight_camera}' "
+                "renders no distance_to_camera -- occlusion is NOT tested.",
+            )
             return yes
         dist = dist.reshape(n, dist.shape[1], dist.shape[2], -1)[..., 0]
         h, w = dist.shape[1], dist.shape[2]
         inside = (u.abs() <= 1.0) & (v.abs() <= 1.0) & (depth > 0)
         px = ((u + 1.0) * 0.5 * w).long().clamp(0, w - 1)
         py = ((v + 1.0) * 0.5 * h).long().clamp(0, h - 1)
-        drawn = dist[torch.arange(n, device=dist.device), py, px].to(u.device)
+        drawn = dist[torch.arange(n, device=dist.device), py.to(dist.device), px.to(dist.device)].to(u.device)
         ball = depth * torch.sqrt(1.0 + (u * tan_h) ** 2 + (v * tan_v) ** 2)
         surface = ball - self.config.ball_radius_m - self.config.occlusion_tolerance_m
         clear = ~torch.isfinite(drawn) | (drawn >= surface)
@@ -1398,7 +1572,9 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
     def _pose_index(self) -> Tensor:
         pose = getattr(self._ball_source(), "pose", None)
         if pose is None:
-            return torch.full((self.env.num_envs,), -1, dtype=torch.long, device=self.env.device)
+            return torch.full(
+                (self.inputs.num_envs,), -1, dtype=torch.long, device=self.inputs.device
+            )
         return pose
 
     def _pose_active(self) -> Tensor:
@@ -1418,53 +1594,64 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
                 GO2_POSES, POSE_HOLD_SEC, POSE_RELEASE, load_step,
             )
 
-            dev = self.env.device
+            dev = self.inputs.device
             names = list(getattr(self._ball_source().config, "poses", []))
-            lib = self.env.motion_lib
+            lib = self._world.motion_lib()
 
             def seconds(step):
                 if step["kind"] == "play":
                     return abs(step["t1"] - step["t0"])
                 return step["reach"] if step["reach"] is not None else self.config.pose_reach_sec
 
-            self._pose_segments = []
-            for n in names:
-                main = [load_step(lib, st, dev) for st in GO2_POSES[n]]
+            segments = []
+            for name in names:
+                main = [load_step(lib, st, dev) for st in GO2_POSES[name]]
                 hold = {"kind": "hold", "of": len(main) - 1,
-                        "frame": main[-1]["frame"], "sec": POSE_HOLD_SEC.get(n, self.config.pose_hold_sec)}
-                release = [load_step(lib, st, dev) for st in POSE_RELEASE.get(n, [])]
+                        "frame": main[-1]["frame"],
+                        "sec": POSE_HOLD_SEC.get(name, self.config.pose_hold_sec)}
+                release = [load_step(lib, st, dev) for st in POSE_RELEASE.get(name, [])]
                 for st in main + release:
                     st["sec"] = seconds(st)
-                self._pose_segments.append(main + [hold] + release)
-            width = max((len(sg) for sg in self._pose_segments), default=1)
+                segments.append(main + [hold] + release)
+            width = max((len(sg) for sg in segments), default=1)
             p_n = max(len(names), 1)
-            self._pose_seg_end = torch.zeros(p_n, width, device=dev)
-            self._pose_seg_hold = torch.zeros(p_n, width, dtype=torch.bool, device=dev)
-            self._pose_nseg = torch.ones(p_n, dtype=torch.long, device=dev)
-            self._pose_reached_at = torch.zeros(p_n, device=dev)
-            self._pose_hold_end = torch.zeros(p_n, device=dev)
-            for p, (n, sg) in enumerate(zip(names, self._pose_segments)):
+            seg_end = torch.zeros(p_n, width, device=dev)
+            seg_hold = torch.zeros(p_n, width, dtype=torch.bool, device=dev)
+            nseg = torch.ones(p_n, dtype=torch.long, device=dev)
+            reached_at = torch.zeros(p_n, device=dev)
+            hold_end = torch.zeros(p_n, device=dev)
+            for p, (name, sg) in enumerate(zip(names, segments)):
                 ends = torch.tensor([st["sec"] for st in sg], device=dev).cumsum(0)
-                self._pose_seg_end[p, : len(sg)] = ends
-                self._pose_seg_end[p, len(sg):] = ends[-1]
-                self._pose_seg_hold[p, : len(sg)] = torch.tensor(
+                seg_end[p, : len(sg)] = ends
+                seg_end[p, len(sg):] = ends[-1]
+                seg_hold[p, : len(sg)] = torch.tensor(
                     [st["kind"] == "hold" for st in sg], device=dev
                 )
-                self._pose_nseg[p] = len(sg)
-                h = len(GO2_POSES[n])  # index of the hold segment
-                self._pose_reached_at[p] = ends[h - 1]
-                self._pose_hold_end[p] = ends[h]
-            self._pose_total = self._pose_seg_end[:, -1].clone()
-            body = list(self.env.robot_config.kinematic_info.body_names)
-            front = [body.index(b) for b in ("FL_foot", "FR_foot")]
-            for n, sg in zip(names, self._pose_segments):
-                k = sg[len(GO2_POSES[n])]["frame"]
+                nseg[p] = len(sg)
+                h = len(GO2_POSES[name])  # index of the hold segment
+                reached_at[p] = ends[h - 1]
+                hold_end[p] = ends[h]
+            # Tables over the poses, not the envs: registered constants (a
+            # pose count equal to the env count would otherwise read as a
+            # bare per-env tensor to the attribute guard).
+            constant = self.state.constant
+            self._pose_seg_end = constant("pose_seg_end", seg_end)
+            self._pose_seg_hold = constant("pose_seg_hold", seg_hold)
+            self._pose_nseg = constant("pose_nseg", nseg)
+            self._pose_reached_at = constant("pose_reached_at", reached_at)
+            self._pose_hold_end = constant("pose_hold_end", hold_end)
+            self._pose_total = constant("pose_total", seg_end[:, -1].clone())
+            body = list(self.inputs.robot.kinematic_info.body_names)
+            front = [body.index(b) for b in ("FL_foot", "FR_foot") if b in body]
+            for name, sg in zip(names, segments):
+                k = sg[len(GO2_POSES[name])]["frame"]
+                paws = float(k["pos"][front, 2].min()) if front else float("nan")
                 print(
-                    f"[chase-pose] {n} = {k['spec']}: trunk {float(k['pos'][0, 2]):.2f} m, "
-                    f"nose-up {k['pitch']:+.0f} deg, front paws "
-                    f"{float(k['pos'][front, 2].min()):.2f} m",
+                    f"[chase-pose] {name} = {k['spec']}: trunk {float(k['pos'][0, 2]):.2f} m, "
+                    f"nose-up {k['pitch']:+.0f} deg, front paws {paws:.2f} m",
                     flush=True,
                 )
+            self._pose_segments = segments
         return self._pose_segments
 
     def _pose_timing(self):
@@ -1514,16 +1701,18 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
 
     def _pose_mask_row(self) -> Tensor:
         """[steps * conditionable * 2] mask of one pose target."""
-        if getattr(self, "_pose_row", None) is None:
+        if self._pose_row is None:
             steps = self.config.num_masked_future_steps
             cond = self.conditionable_body_ids.tolist()
-            names = list(self.env.robot_config.kinematic_info.body_names)
-            row = torch.zeros(steps, len(cond), 2, dtype=torch.bool, device=self.env.device)
+            names = list(self.inputs.robot.kinematic_info.body_names)
+            row = torch.zeros(
+                steps, len(cond), 2, dtype=torch.bool, device=self.inputs.device
+            )
             row[:, cond.index(self._root_body_id), :] = True
             for b in self.config.pose_bodies:
                 row[:, cond.index(names.index(b)), 0] = True
                 row[:, cond.index(names.index(b)), 1] = self.config.pose_rotations
-            self._pose_row = row.view(-1)
+            self._pose_row = self.state.constant("pose_mask_row", row.view(-1))
         return self._pose_row
 
     def _pose_lead(self, lead: Tensor) -> Tensor:
@@ -1537,7 +1726,74 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         pose_lead = remaining.unsqueeze(-1) * self._fractions().unsqueeze(0)
         return torch.where(active.unsqueeze(-1), pose_lead, lead)
 
-    def populate_context(self, ctx) -> None:
+    # ------------------------------------------------------------------
+    # Composing the conditioning
+    # ------------------------------------------------------------------
+
+    def _rollout_conditioning(self) -> GoalConditioning:
+        """The commanded base-link targets as the sparse conditioning (the
+        roll-out of ``_rollout``, at heights from ``_target_heights``)."""
+        num_envs = self.inputs.num_envs
+        num_steps = self.config.num_masked_future_steps
+        device = self.inputs.device
+        ground_height = self.inputs.ground_height
+
+        root_pos, root_rot = self._root_pos, self._root_rot
+        lead = self._lead_times()
+        target_xy, target_heading = self._rollout(root_pos, root_rot, lead)
+
+        ground = ground_heights_of(ground_height, target_xy)  # [envs, steps]
+        cmd = self._command()
+        speed_cmd = cmd[:, [0, 2]].norm(dim=-1, keepdim=True)
+        current_height = root_pos[:, 2:3] - ground_height(root_pos[:, :2]).view(num_envs, 1)
+        height = self._target_heights(speed_cmd, current_height)  # [envs, 1]
+        target_pos = torch.cat(
+            [target_xy, (ground + height).unsqueeze(-1)], dim=-1
+        )  # [envs, steps, 3]
+
+        up = torch.zeros(num_envs * num_steps, 3, device=device, dtype=torch.float)
+        up[:, 2] = 1.0
+        if self.config.preserve_tilt:
+            # Turn the body's CURRENT orientation about world up to the
+            # commanded heading: the target carries the roll and pitch the
+            # dog actually has, the way a clip's rigid_body_rot does.
+            heading_now = rotations.calc_heading(root_rot, True).unsqueeze(-1)
+            delta = (target_heading - heading_now).reshape(-1)
+            spin = rotations.quat_from_angle_axis(delta, up, True)
+            current = root_rot.unsqueeze(1).expand(-1, num_steps, -1).reshape(-1, 4)
+            target_rot = rotations.quat_mul(spin, current, True).view(
+                num_envs, num_steps, 4
+            )
+        else:
+            target_rot = rotations.quat_from_angle_axis(
+                target_heading.reshape(-1), up, True
+            ).view(num_envs, num_steps, 4)
+
+        # Masked-out bodies are zeroed downstream; they only need to be finite.
+        ref_pos = target_pos.unsqueeze(2).repeat(1, 1, self._num_bodies, 1)
+        ref_rot = self._identity_quat.view(1, 1, 1, 4).repeat(
+            num_envs, num_steps, self._num_bodies, 1
+        )
+        ref_pos[:, :, self._root_body_id, :] = target_pos
+        ref_rot[:, :, self._root_body_id, :] = target_rot
+
+        reference = self.inputs.reference
+        clip_times = (
+            reference.times.unsqueeze(-1)
+            if reference is not None and reference.has_clips
+            else self._now().unsqueeze(-1)
+        )
+        return GoalConditioning(
+            ref_pos=ref_pos,
+            ref_rot=ref_rot,
+            target_times=clip_times + lead,
+            time_offsets=lead,
+            target_poses_masks=self.mm_poses_masks.clone(),
+            target_bodies_masks=self.mm_bodies_masks.clone(),
+        )
+
+    def _compose(self) -> None:
+        """Build this step's conditioning and write it to the published slots."""
         active = self._pose_active()
         if bool(active.any()):
             stage, _ = self._pose_stage()
@@ -1547,50 +1803,55 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
             hold = self._pose_timing()[3]
             begun = active & (stage >= 0) & (stage != self._pose_anchor_seg) & ~hold
             if bool(begun.any()):
-                root = self.env.simulator.get_root_state()
-                self._pose_anchor_xy[begun] = root.root_pos[begun, :2]
+                self._pose_anchor_xy[begun] = self._root_pos[begun, :2]
                 self._pose_anchor_heading[begun] = rotations.calc_heading(
-                    root.root_rot[begun], True
+                    self._root_rot[begun], True
                 )
-            self._pose_anchor_seg = torch.where(active & (stage >= 0), stage, self._pose_anchor_seg)
+            self._pose_anchor_seg.copy_(
+                torch.where(active & (stage >= 0), stage, self._pose_anchor_seg)
+            )
             active = active & (stage >= 0)
         # Only touch the body mask around pose throws (and once after, to put
         # it back): something else may be steering it (PoseTestControl).
-        if bool(active.any()) or getattr(self, "_pose_mask_dirty", False):
-            if self._pose_base_mask is None:
-                self._pose_base_mask = self.masked_mimic_target_bodies_masks.clone()
-            mask = self._pose_base_mask.clone()
-            mask[active] = self._pose_mask_row()
-            self.masked_mimic_target_bodies_masks[:] = mask
+        if bool(active.any()) or self._pose_mask_dirty:
+            mask = self._base_bodies_row.unsqueeze(0).expand(
+                self.inputs.num_envs, -1
+            ).clone()
+            if bool(active.any()):
+                mask[active] = self._pose_mask_row()
+            self.mm_bodies_masks.copy_(mask)
             self._pose_mask_dirty = bool(active.any())
-        super().populate_context(ctx)
+        mm = self._rollout_conditioning()
         # Stand up: the chase's height rule is "wherever the trunk already
         # is", so a dog still folded from a pose -- or one sinking while it
         # stops -- would be told to stay down (measured: it settled to 0.24 m
         # and lay down instead of sitting). Hold the corpus standing height.
         standing = (self._now() < self._stand_until) & ~active
-        if bool(standing.any()):
-            if self._height_a is None:
-                self._measure_height_fit()
-            ref_pos = ctx.masked_mimic.ref_pos.clone()
-            ground = self.env.terrain.get_ground_heights(
-                ref_pos[standing][:, :, self._root_body_id, :2].reshape(-1, 2)
-            ).view(-1, ref_pos.shape[1])
-            ref_pos[standing, :, self._root_body_id, 2] = ground + float(self._height_a)
-            ctx.masked_mimic.ref_pos = ref_pos
-        # What MaskedMimic is told this step: the recorder's action labels.
-        self._last_mm = ctx.masked_mimic
-        if not bool(active.any()):
-            return
+        if self._height_a is None:
+            self._corpus_stats()
+        if bool(standing.any()) and self._height_a is not None:
+            xy = mm.ref_pos[standing][:, :, self._root_body_id, :2]
+            ground = ground_heights_of(self.inputs.ground_height, xy)
+            mm.ref_pos[standing, :, self._root_body_id, 2] = ground + float(self._height_a)
+        if bool(active.any()):
+            self._place_poses(mm, active)
+        # What MaskedMimic is told this step, as the demonstrator sees it.
+        self._remember(mm)
+        self._write(self._drive(mm))
+
+    def _place_poses(self, mm: GoalConditioning, active: Tensor) -> None:
+        """Overwrite the posing envs' targets with their pose chain's frames."""
         from protomotions.envs.control.poses import place, place_bodies, play_frames
 
         segments = self._pose_chains()
         pose = self._pose_index()
+        stage, _ = self._pose_stage()
         seg_start = self._pose_timing()[1]
         now = self._now()
-        lead = ctx.masked_mimic.time_offsets
-        ref_pos, ref_rot = ctx.masked_mimic.ref_pos.clone(), ctx.masked_mimic.ref_rot.clone()
-        steps = ref_pos.shape[1]
+        lead = mm.time_offsets
+        ground_height = self.inputs.ground_height
+        lib = self._world.motion_lib()
+        steps = mm.ref_pos.shape[1]
         for p, chain in enumerate(segments):
             for k, step in enumerate(chain):
                 rows = active & (pose == p) & (stage == k)
@@ -1615,35 +1876,103 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
                     # times, so a clip played in reverse is as valid a target.
                     way = 1.0 if step["t1"] >= step["t0"] else -1.0
                     times = step["t0"] + way * (tau.unsqueeze(-1) + lead_rows).clamp(0.0, step["sec"])
-                    pos_rel, rot_rel = play_frames(self.env.motion_lib, step, times)
+                    pos_rel, rot_rel = play_frames(lib, step, times)
                     b = pos_rel.shape[1]
                     pos, rot = place_bodies(
                         pos_rel, rot_rel,
                         anchor_xy.repeat_interleave(steps, 0), anchor_h.repeat_interleave(steps, 0),
-                        self.env.terrain,
+                        ground_height,
                     )
-                    ref_pos[rows] = pos.view(r, steps, b, 3)
-                    ref_rot[rows] = rot.view(r, steps, b, 4)
+                    mm.ref_pos[rows] = pos.view(r, steps, b, 3)
+                    mm.ref_rot[rows] = rot.view(r, steps, b, 4)
                 else:
-                    pos, rot = place(step["frame"], anchor_xy, anchor_h, self.env.terrain)
-                    ref_pos[rows] = pos.unsqueeze(1).expand(-1, steps, -1, -1)
-                    ref_rot[rows] = rot.unsqueeze(1).expand(-1, steps, -1, -1)
-        ctx.masked_mimic.ref_pos = ref_pos
-        ctx.masked_mimic.ref_rot = ref_rot
-        self._last_mm = ctx.masked_mimic
+                    pos, rot = place(step["frame"], anchor_xy, anchor_h, ground_height)
+                    mm.ref_pos[rows] = pos.unsqueeze(1).expand(-1, steps, -1, -1)
+                    mm.ref_rot[rows] = rot.unsqueeze(1).expand(-1, steps, -1, -1)
+
+    def _remember(self, mm: GoalConditioning) -> None:
+        """Keep ``mm`` as this step's demonstrator conditioning."""
+        self._demo.copy_(mm)
+        self._have_demo = True
+
+    def _drive(self, mm: GoalConditioning) -> GoalConditioning:
+        """What is actually sent: the demonstrator's own conditioning here; a
+        driver (VlaGoalControl) replaces it with its own."""
+        return mm
+
+    def _write(self, mm: GoalConditioning) -> None:
+        """Store the conditioning in the published slots (and the markers)."""
+        self.mm_ref_pos.copy_(mm.ref_pos)
+        self.mm_ref_rot.copy_(mm.ref_rot)
+        self.mm_target_times.copy_(mm.target_times)
+        self.mm_time_offsets.copy_(mm.time_offsets)
+        self.mm_poses_masks.copy_(mm.target_poses_masks)
+        self.mm_bodies_masks.copy_(mm.target_bodies_masks)
+        self._marker_target_pos.copy_(mm.ref_pos[:, :, self._root_body_id])
+
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
+        """The parent's ``mimic.*`` names, and the composed goal as the global
+        ``masked_mimic.*`` targets (plus whatever other modality the trained
+        canvas carries, served as the parent serves it)."""
+        published = MimicControl.publish(self, env_ids)
+        rows = slice(None) if env_ids is None else env_ids
+        fields_: Dict[str, Tensor] = {
+            "ref_pos": self.mm_ref_pos[rows],
+            "ref_rot": self.mm_ref_rot[rows],
+            "target_times": self.mm_target_times[rows],
+            "time_offsets": self.mm_time_offsets[rows],
+            "target_poses_masks": self.mm_poses_masks[rows],
+            "target_bodies_masks": self.mm_bodies_masks[rows],
+        }
+        if self.anchor_translation_mask is not None:
+            fields_.update(
+                anchor_translation_mask=self._anchor_translation_mask[rows],
+                anchor_rotation_mask=self._anchor_rotation_mask[rows],
+            )
+        if self.local_stream is not None:
+            motion_times = self.inputs.reference.times[rows]
+            fields_.update(
+                self._stream_context("local_", self.local_stream, motion_times, env_ids)
+            )
+        if self.config.style is not None:
+            fields_.update(self._query_style_samples(env_ids))
+        if self.config.velocity_command is not None:
+            # The velocity the goal implies: the farthest target's planar
+            # displacement over its lead time.
+            root = self._root_body_id
+            lead = self.mm_time_offsets[rows, -1:].clamp_min(self.inputs.dt)
+            shift = self.mm_ref_pos[rows, -1, root, :2] - self._root_pos[rows, :2]
+            fields_.update(
+                average_velocity=shift / lead,
+                velocity_command_mask=torch.ones(
+                    shift.shape[0], 1, dtype=torch.bool, device=shift.device
+                ),
+            )
+        published.update(
+            {f"masked_mimic.{name}": value for name, value in fields_.items()}
+        )
+        return published
+
+    # ------------------------------------------------------------------
+    # The question, the answer and the pose throw
+    # ------------------------------------------------------------------
 
     def _ball_present(self) -> Tensor:
         """False on a throw with no ball: nothing there to be seen."""
         present = getattr(self._ball_source(), "present", None)
         if present is None:
-            return torch.ones(self.env.num_envs, dtype=torch.bool, device=self.env.device)
+            return torch.ones(
+                self.inputs.num_envs, dtype=torch.bool, device=self.inputs.device
+            )
         return present
 
     def _look_mode(self) -> Tensor:
         """True on a "can you see a ball?" throw: find it, face it, answer."""
         look = getattr(self._ball_source(), "look", None)
         if look is None:
-            return torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.env.device)
+            return torch.zeros(
+                self.inputs.num_envs, dtype=torch.bool, device=self.inputs.device
+            )
         return look
 
     def _holding(self) -> Tensor:
@@ -1666,7 +1995,9 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
     def _searching(self) -> Tensor:
         """Sweeping for a ball it cannot see (not a pose, not given up)."""
         if not self._unprivileged():
-            return torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.env.device)
+            return torch.zeros(
+                self.inputs.num_envs, dtype=torch.bool, device=self.inputs.device
+            )
         return ~self._ball_seen & (self._answer != ANSWER_NO) & ~self._pose_active()
 
     def _command_heading(self, root_pos: Tensor) -> Tensor:
@@ -1693,15 +2024,14 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         throw = getattr(source, "throw_id", None)
         if throw is None:
             return
-        root = self.env.simulator.get_root_state()
-        heading = rotations.calc_heading(root.root_rot, True)
+        heading = rotations.calc_heading(self._root_rot, True)
         fresh = throw != self._answer_throw
         if bool(fresh.any()):
             self._answer[fresh] = ANSWER_NONE
             self._blind_turn[fresh] = 0.0
             self._answer_throw[fresh] = throw[fresh]
             # A pose goes where the dog is now, facing the way it faces.
-            self._pose_anchor_xy[fresh] = root.root_pos[fresh, :2]
+            self._pose_anchor_xy[fresh] = self._root_pos[fresh, :2]
             self._pose_anchor_heading[fresh] = heading[fresh]
             self._pose_start[fresh] = self._now()[fresh]
             self._pose_anchor_seg[fresh] = -1
@@ -1717,13 +2047,13 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
             torch.sin(heading - self._prev_heading),
             torch.cos(heading - self._prev_heading),
         ).abs()
-        self._prev_heading = heading
+        self._prev_heading.copy_(heading)
         # A privileged chase pins _ball_seen True; presence keeps an absent
         # ball from being "seen" there too.
         seen = self._ball_seen & self._ball_present()
         blind = ~seen
-        self._blind_turn = torch.where(
-            blind & ~fresh, self._blind_turn + turned, torch.zeros_like(turned)
+        self._blind_turn.copy_(
+            torch.where(blind & ~fresh, self._blind_turn + turned, torch.zeros_like(turned))
         )
         now = self._now()
         pending = self._answer == ANSWER_NONE
@@ -1749,16 +2079,18 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         # A pose command ignores the balls: "doing it" until the pose's
         # deadline, "done" after, and the next throw once it has been held.
         posing = self._pose_active()
-        self._was_pose = posing.clone()
+        self._was_pose.copy_(posing)
         if bool(posing.any()):
             elapsed = now - self._pose_start
             done_at = self._pose_done_sec()
             reached = elapsed >= done_at
-            self._answer = torch.where(
-                posing,
-                torch.where(reached, torch.full_like(self._answer, ANSWER_YES),
-                            torch.full_like(self._answer, ANSWER_NONE)),
-                self._answer,
+            self._answer.copy_(
+                torch.where(
+                    posing,
+                    torch.where(reached, torch.full_like(self._answer, ANSWER_YES),
+                                torch.full_like(self._answer, ANSWER_NONE)),
+                    self._answer,
+                )
             )
             if request is not None:
                 request |= posing & (elapsed >= self._pose_end_sec())
@@ -1775,22 +2107,21 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
                 self._pose_path[e].append(
                     f"{float(trunk[e]):.2f}/{float(pitch[e]):+.0f}/{float(paws[e]):.2f}"
                 )
-        self._pose_prev_stage = stage
+        self._pose_prev_stage.copy_(stage)
 
     def _pose_measures(self):
-        """(lower front foot above ground, trunk nose-up) per env, m and deg."""
-        names = list(self.env.robot_config.kinematic_info.body_names)
-        pos = self.env.simulator.get_bodies_state().rigid_body_pos
+        """(lower front foot above ground, trunk nose-up, trunk height) per env,
+        m and deg, from the latched measurement."""
+        names = list(self.inputs.robot.kinematic_info.body_names)
         front = [names.index(b) for b in ("FL_foot", "FR_foot")]
-        feet = pos[:, front]
-        ground = self.env.terrain.get_ground_heights(feet[..., :2].reshape(-1, 2)).view(-1, 2)
+        feet = self._body_pos[:, front]
+        ground = ground_heights_of(self.inputs.ground_height, feet[..., :2])
         paws = (feet[..., 2] - ground).min(dim=-1).values
-        root = self.env.simulator.get_root_state()
-        x = torch.zeros_like(root.root_pos)
+        x = torch.zeros_like(self._root_pos)
         x[:, 0] = 1.0
-        fwd = rotations.quat_rotate(root.root_rot, x, True)
+        fwd = rotations.quat_rotate(self._root_rot, x, True)
         pitch = torch.rad2deg(torch.atan2(fwd[:, 2], torch.linalg.norm(fwd[:, :2], dim=-1)))
-        trunk = root.root_pos[:, 2] - self.env.terrain.get_ground_heights(root.root_pos[:, :2]).view(-1)
+        trunk = self._root_pos[:, 2] - self.inputs.ground_height(self._root_pos[:, :2]).view(-1)
         return paws, pitch, trunk
 
     def _watch_pose(self, holding: Tensor) -> None:
@@ -1867,24 +2198,26 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
             return
         self._lock_any_ball()
         in_view = self._in_view()
-        self._ball_in_view = in_view
+        self._ball_in_view.copy_(in_view)
         seen = in_view
-        if self.config.eye_component:
+        eye = self._eye()
+        if eye is not None:
             # Out of a ZOOMED window is not lost: the eye is widening its
             # view a level at a time (CameraEye.next_gaze), and until it is
             # all the way out the dog keeps chasing its last sighting. Only
             # a ball still missing at zoom 1 starts a search.
-            eye = self.env.control_manager.components[self.config.eye_component]
             widening = self._ball_seen & ~in_view & (eye.zoom > 1.0)
             seen = in_view | widening
-            self._held_xy = torch.where(
-                widening.unsqueeze(-1),
-                self._held_xy + self._held_vel * self.env.dt,
-                self._held_xy,
+            self._held_xy.copy_(
+                torch.where(
+                    widening.unsqueeze(-1),
+                    self._held_xy + self._held_vel * self.inputs.dt,
+                    self._held_xy,
+                )
             )
         mask = in_view.unsqueeze(-1)
-        self._held_xy = torch.where(mask, self._goal_xy(), self._held_xy)
-        self._held_vel = torch.where(mask, self._ball_vel(), self._held_vel)
+        self._held_xy.copy_(torch.where(mask, self._goal_xy(), self._held_xy))
+        self._held_vel.copy_(torch.where(mask, self._ball_vel(), self._held_vel))
         lost = self._ball_seen & ~seen
         if bool(lost.any()):
             # Fix the sweep direction once, at the moment sight is lost, and
@@ -1898,14 +2231,14 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
                     torch.ones_like(self._search_sign),
                     -torch.ones_like(self._search_sign),
                 )
-            self._search_sign = torch.where(lost, side, self._search_sign)
+            self._search_sign.copy_(torch.where(lost, side, self._search_sign))
         changed = lost | (seen & ~self._ball_seen)
         if bool(changed.any()):
             self._epoch[changed] += 1
-        self._ball_seen = seen
+        self._ball_seen.copy_(seen)
         if bool(in_view.any()):
-            self._last_bearing = torch.where(
-                in_view, self._bearing_to(self._goal_xy()), self._last_bearing
+            self._last_bearing.copy_(
+                torch.where(in_view, self._bearing_to(self._goal_xy()), self._last_bearing)
             )
 
     def _latch_search(self, env_ids: Tensor) -> None:
@@ -1914,35 +2247,20 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         Measured from the heading the dog has NOW, so legs compose -- each
         one picks up where the last finished and the rotation continues in
         one direction instead of rocking between two. Stored as an absolute
-        world heading so the target stops receding once it is reached; a
-        target re-derived from the current heading every step is a carrot on
-        a stick and the dog spins forever chasing a fixed bearing error.
+        world heading so the target stops receding once it is reached.
         """
-        root_state = self.env.simulator.get_root_state()
-        heading = rotations.calc_heading(root_state.root_rot, True)
+        heading = rotations.calc_heading(self._root_rot, True)
         self._sweep_heading[env_ids] = (
             heading + self._search_sign * math.radians(self.config.search_turn_deg)
         )[env_ids]
 
     def _foot_load(self) -> Optional[Tensor]:
-        """Load under each contact body, or None if unavailable.
-
-        get_bodies_contact_buf() returns forces already converted to the
-        common body ordering, which is the ordering contact_body_ids
-        indexes -- so the two line up. The field is
-        rigid_body_contact_forces; RobotState also has a rigid_body_contacts
-        this does NOT populate, and reading that one silently yields None.
-        """
-        ids = getattr(self.env, "contact_body_ids", None)
-        if ids is None or len(ids) == 0:
+        """Load under each contact body (``robot.contact_bodies`` order), or
+        None if unavailable."""
+        names = list(getattr(self.inputs.robot, "contact_bodies", None) or [])
+        if not names or isinstance(self.inputs.robot.contact_bodies, str):
             return None
-        contacts = self.env.simulator.get_bodies_contact_buf()
-        forces = getattr(contacts, "rigid_body_contact_forces", None)
-        if forces is None:
-            forces = getattr(contacts, "rigid_body_contacts", None)
-        if forces is None:
-            return None
-        return forces[:, ids].norm(dim=-1)
+        return self._world.contact_load(names)
 
     def _lean_sign(self) -> Tensor:
         """+1 if the weight is on the left feet, -1 if on the right.
@@ -1952,15 +2270,14 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         has no left/right feet to compare -- an arbitrary but CONSTANT
         choice, which is the property that matters.
         """
-        default = torch.ones(self.env.num_envs, device=self.env.device)
+        default = torch.ones(self.inputs.num_envs, device=self.inputs.device)
         load = self._foot_load()
-        names = list(self.env.robot_config.contact_bodies or [])
+        names = list(getattr(self.inputs.robot, "contact_bodies", None) or [])
         left = [i for i, n in enumerate(names) if len(n) > 1 and n[1] in "Ll"]
         right = [i for i, n in enumerate(names) if len(n) > 1 and n[1] in "Rr"]
         if load is None or not left or not right or load.shape[1] != len(names):
             # Say so. Falling back to a constant is survivable behaviour but
-            # it is NOT the configured one, and a silent fallback here is
-            # what hid the field-name bug that made every sweep turn left.
+            # it is NOT the configured one.
             if not self._lean_warned:
                 print(
                     "[chase-vision] search_follows_lean is on but foot load "
@@ -1976,8 +2293,7 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
 
     def _sweep_error(self) -> Tensor:
         """Signed angle still to turn on this leg."""
-        root_state = self.env.simulator.get_root_state()
-        heading = rotations.calc_heading(root_state.root_rot, True)
+        heading = rotations.calc_heading(self._root_rot, True)
         delta = self._sweep_heading - heading
         return torch.atan2(torch.sin(delta), torch.cos(delta))
 
@@ -1991,7 +2307,7 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         """
         if not self._unprivileged():
             return self._goal_xy()
-        here = self.env.simulator.get_root_state().root_pos[:, :2]
+        here = self._root_pos[:, :2]
         # _held_xy IS the live ball whenever it is in view (refreshed each
         # look); it only differs while a zoomed-out eye is re-finding it.
         return torch.where(self._ball_seen.unsqueeze(-1), self._held_xy, here)
@@ -2009,19 +2325,10 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
     def _target_xy(self) -> Tensor:
         """The point to run at: where the ball will be when the deadline arrives.
 
-        Re-evaluated EVERY step from the current ball state -- position and
-        velocity as measured now -- against the fixed deadline. With the
-        velocity known exactly (the sim) this is the same world point every
-        step, so nothing visibly re-plans. The point of evaluating it live is
-        the real robot: a perception estimate of the ball gets better as the
-        dog closes, and this folds each better measurement straight into the
-        target without touching the deadline. Only the DEADLINE is per plan;
-        if a better estimate reveals it cannot be met, it expires and
-        _lead_times re-plans from where the dog actually is.
-        (_ball_vel() is where an estimated velocity would plug in.)
-
-        Unprivileged: this is the BELIEF, not the ball -- the sighting while
-        it is in view, the latched point behind the robot while it is not.
+        Re-evaluated EVERY step from the current ball state against the fixed
+        deadline. Only the DEADLINE is per plan; if a better estimate reveals
+        it cannot be met, it expires and _lead_times re-plans from where the
+        dog actually is. Unprivileged: this is the BELIEF, not the ball.
         """
         have = (self._deadline_plan >= 0).unsqueeze(-1)
         remaining = (self._deadline - self._now()).clamp(
@@ -2035,12 +2342,11 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
             # The chord of the turn still to make, on a circle of the corpus's
             # radius: it starts at the dog and closes to it as the leg ends,
             # so the dog creeps round the circle while it sweeps.
-            root = self.env.simulator.get_root_state()
-            heading = rotations.calc_heading(root.root_rot, True)
+            heading = rotations.calc_heading(self._root_rot, True)
             err = self._sweep_error()
             chord = 2.0 * self.config.search_turn_radius_m * torch.sin(err.abs() * 0.5)
             ang = heading + 0.5 * err
-            arc = root.root_pos[:, :2] + chord.unsqueeze(-1) * torch.stack(
+            arc = self._root_pos[:, :2] + chord.unsqueeze(-1) * torch.stack(
                 [torch.cos(ang), torch.sin(ang)], dim=-1
             )
             target = torch.where(searching.unsqueeze(-1), arc, target)
@@ -2052,8 +2358,7 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         Solves |delta + vel (tau + s)| = top_speed s + stop_distance for the
         smallest s >= 0. With vel = 0 this is exactly (range - stop) /
         top_speed, the static-ball budget. If the ball outruns the dog
-        (no positive root) the run term falls back to the horizon ceiling:
-        the dog is still sent after it, just with the longest deadline.
+        (no positive root) the run term falls back to the horizon ceiling.
         """
         vmax = self._top_speed()
         stop = self.config.stop_distance
@@ -2078,95 +2383,60 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         s = torch.where(torch.isfinite(s), s, fallback)
         return s.clamp(0.0, self.config.max_horizon_sec)
 
-    def _now(self) -> Tensor:
-        """Elapsed seconds per env. Monotonic: this task never resets."""
-        return self.env.progress_buf.float() * self.env.dt
-
     def _lead_times(self) -> Tensor:
         """Time remaining until the deadline -- counting DOWN.
 
         The deadline is ABSOLUTE, set once when the ball is thrown, exactly as
         MaskedMimic target times are absolute moments in a clip. What the
         policy sees is therefore 2.00 s, 1.98 s, 1.96 s ... and that countdown
-        is the urgency signal it was distilled against.
-
-        Recomputing range / top_speed every step -- which is what this did
-        before -- makes the deadline recede perpetually: always "get there in
-        2 seconds from now", never arriving, so the countdown never happens
-        (Eric: "you are always saying: be at the target immediately? That
-        isn't how mimic is supposed to work"). It is a standing demand for
-        maximum urgency re-issued fifty times a second, not a deadline.
-
-        A fresh throw sets a new deadline. So does letting one expire, which
-        is the miss case -- the analogue of MaskedMimic shifting its slot on
-        to the next target once the current one is passed.
+        is the urgency signal it was distilled against. A fresh throw sets a
+        new deadline; so does letting one expire (the miss case).
         """
         now = self._now()
         expired = (self._deadline - now) <= self.config.min_horizon_sec
-        # Restart per THROW, never per ball movement: a moving ball changes
-        # position every step, and a deadline re-issued every step is the
-        # standing maximum-urgency demand the docstring above warns of.
-        # A throw or course change is only news if the dog can SEE it. When
-        # blind, the ball's plan id is privileged information -- keying off it
-        # would let the dog re-plan on a re-throw it has no way of noticing.
+        # Restart per THROW, never per ball movement. A throw or course
+        # change is only news if the dog can SEE it: when blind, the ball's
+        # plan id is privileged information.
         plan_changed = self._plan_id() != self._deadline_plan
         if self._unprivileged():
             plan_changed = plan_changed & self._ball_seen
         restart = expired | plan_changed | (self._epoch != self._deadline_epoch)
         if bool(restart.any()):
             self._set_deadline(restart)
-        # Both bounds, not just the floor: max_horizon_sec caps the BUDGET at
-        # issue time, but a stale deadline (clock rewound under it) would
-        # otherwise pass straight through here as an absurd lead time.
+        # Both bounds, not just the floor: a stale deadline (clock rewound
+        # under it) would otherwise pass straight through as an absurd lead.
         remaining = (self._deadline - now).clamp(
             self.config.min_horizon_sec, self.config.max_horizon_sec
         )
         return self._pose_lead(remaining.unsqueeze(-1) * self._fractions().unsqueeze(0))
 
     def _set_deadline(self, env_ids: Tensor) -> None:
-        """Budget range / top_speed from now: the most urgent time the robot
-        could actually meet, fixed for the rest of this throw."""
+        """Budget turn + run from now: the most urgent time the robot could
+        actually meet, fixed for the rest of this throw. ``env_ids`` may be a
+        bool mask or ids."""
         mask = torch.zeros(
-            self.env.num_envs, dtype=torch.bool, device=self.env.device
+            self.inputs.num_envs, dtype=torch.bool, device=self.inputs.device
         )
         mask[env_ids] = True
         if self._unprivileged():
-            # Planning with nothing in view: (re-)latch the belief behind the
-            # robot. Doing it HERE and only here means every search leg --
-            # the first one, and each one after the previous expires -- is
-            # measured from the heading the dog has now, so consecutive legs
-            # keep the sweep going instead of re-aiming at the same point.
+            # Planning with nothing in view: (re-)latch the sweep leg here and
+            # only here, so every leg is measured from the heading the dog has
+            # now and consecutive legs keep the sweep going.
             blind = mask & ~self._ball_seen & (self._answer != ANSWER_NO)
             if bool(blind.any()):
                 self._latch_search(blind)
-        root_state = self.env.simulator.get_root_state()
-        root_pos = root_state.root_pos
+        root_pos = self._root_pos
         ball = self._belief_xy()
         delta = ball - root_pos[:, :2]
-        aim = (
-            torch.linalg.norm(delta, dim=-1) - self.config.stop_distance
-        ).clamp_min(0.0)
 
-        # Budget the TURN as well as the run. range/top_speed alone assumes a
-        # straight sprint from a standing start already facing the ball, so a
-        # ball behind is demanded in 70% of the time it genuinely needs -- and
-        # the whole shortfall lands exactly when the dog should be turning. A
-        # 180 deg turn takes 0.89 s at the go2's measured 3.51 rad/s; the old
-        # budget allowed 0.00 s for it (Eric: with a ball behind it "choses to
-        # turn slowly and sometimes not in a natural way").
-        heading = rotations.calc_heading(root_state.root_rot, True)
+        # Budget the TURN as well as the run: a 180 deg turn takes 0.89 s at
+        # the go2's measured 3.51 rad/s, which range/top_speed alone ignores.
+        heading = rotations.calc_heading(self._root_rot, True)
         goal_heading = torch.atan2(delta[:, 1], delta[:, 0])
         bearing = torch.atan2(
             torch.sin(goal_heading - heading), torch.cos(goal_heading - heading)
         ).abs()
-        # The turn is ALWAYS paid for, gate or no gate: a ball behind gets
-        # |bearing|/top_yaw more than the same distance ahead. The gate, when
-        # enabled, additionally removes the run term so the deadline becomes
-        # pivot-only; off by default, so the budget here is turn + run.
         # Moving ball: the run term is an INTERCEPT, not the current range.
-        # Solve for the running time to meet the ball, then refine the turn
-        # against the intercept point itself (the dog turns toward where it is
-        # going, not toward where the ball is now) and solve once more.
         vel = self._belief_vel()
         # A search leg is swept at the deliberate rate; a leg planned against
         # a real sighting is turned as fast as the dog can.
@@ -2178,8 +2448,7 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         tau = bearing / yaw_rate
         run = self._intercept_run_time(delta, vel, tau)
         # Fixed point: the turn depends on where the intercept is, and the
-        # intercept depends on how long the turn takes. A few vectorized
-        # iterations converge it; for a static ball it is exact at once.
+        # intercept depends on how long the turn takes.
         for _ in range(8):
             point = ball + vel * (tau + run).unsqueeze(-1)
             d2 = point - root_pos[:, :2]
@@ -2189,7 +2458,6 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
             ).abs()
             tau = bearing / yaw_rate
             run = self._intercept_run_time(delta, vel, tau)
-        # (aim / top_speed is what `run` reduces to for a static ball.)
         budget = (tau + self._bearing_gate(bearing) * run).clamp(
             self.config.min_horizon_sec, self.config.max_horizon_sec
         )
@@ -2201,28 +2469,16 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
             budget,
         )
         if self._unprivileged():
-            # Searching: no run term at all. The budget is exactly the time
-            # to turn this leg at the sweep rate, so the instruction reduces
-            # to "face that way by then" and the dog stays put.
+            # Searching: no run term at all -- "face that way by then".
             sweep = (self._sweep_error().abs() / self._search_yaw()).clamp(
                 self.config.min_horizon_sec, self.config.max_horizon_sec
             )
             budget = torch.where(self._ball_seen, budget, sweep)
         now = self._now()
         self._deadline[env_ids] = now[env_ids] + budget[env_ids]
-        # The prediction at issue time, from the CLAMPED budget -- if the
-        # ceiling bit, this is still where the ball will be when the deadline
-        # arrives. _target_xy() recomputes the same quantity live each step.
         self._intercept_xy[env_ids] = (ball + vel * budget.unsqueeze(-1))[env_ids]
         self._deadline_plan[env_ids] = self._plan_id()[env_ids]
         self._deadline_epoch[env_ids] = self._epoch[env_ids]
-
-    def step(self) -> None:
-        """Look first, then plan. The ball component has already moved."""
-        self._update_belief()
-        self._update_answer()
-        super().step()
-        self._report_sight()
 
     def _report_sight(self) -> None:
         """How much of the chase is spent blind, and how long a search takes."""
@@ -2238,10 +2494,10 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
             self._blind_run[done] = 0
         if self._sight_steps < every:
             return
-        steps = max(self._sight_steps * self.env.num_envs, 1)
+        steps = max(self._sight_steps * self.inputs.num_envs, 1)
         spans = self._blind_spans
         blind_s = (
-            sum(spans) / len(spans) * self.env.dt if spans else float("nan")
+            sum(spans) / len(spans) * self.inputs.dt if spans else float("nan")
         )
         sweep = math.degrees(self._search_yaw())
         dwell = self.config.fov_deg / max(sweep, 1e-6)
@@ -2268,9 +2524,14 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         self._blind_spans = []
 
     def _rollout(
-        self, root_pos: Tensor, root_rot: Tensor, lead: Tensor
+        self,
+        root_pos: Tensor,
+        root_rot: Tensor,
+        lead: Tensor,
+        cmd: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor]:
-        # The intercept point, not the ball: for a static ball they coincide.
+        """(target_xy [envs, steps, 2], target_heading [envs, steps]): the
+        intercept point (for a static ball, the ball), faced, by the deadline."""
         delta = self._target_xy() - root_pos[:, :2]
         rng = torch.linalg.norm(delta, dim=-1, keepdim=True)
         direction = delta / rng.clamp_min(1e-6)
@@ -2280,12 +2541,7 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         heading = torch.atan2(direction[:, 1], direction[:, 0])
 
         steps = self.config.num_masked_future_steps
-        # Optional bearing gate, OFF by default: it would hold the position
-        # target near the robot while the ball is behind, leaving "turn" as
-        # the only live instruction. Measured, it never produced that pivot
-        # (see position_gate_full_deg). Disabled, _bearing_gate returns ones
-        # and this is a no-op, so the target below is the plain one: the ball,
-        # faced, by the deadline.
+        # Optional bearing gate, OFF by default (see position_gate_full_deg).
         cur = rotations.calc_heading(root_rot, True)
         bearing = torch.atan2(
             torch.sin(heading - cur), torch.cos(heading - cur)
@@ -2293,10 +2549,7 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         gate = self._bearing_gate(bearing)
         frac = self._fractions().view(1, steps, 1) * gate.view(-1, 1, 1)
         # Each visible slot sits the same fraction of the way along as it does
-        # through the remaining time, so together they state a steady PACE to
-        # the ball rather than only its endpoint. With the default
-        # visible_targets=1 there is a single slot at fraction 1.0, i.e. the
-        # ball itself -- the fractions only bite when more are shown.
+        # through the remaining time, so together they state a steady PACE.
         along = root_pos[:, :2].unsqueeze(1) + (
             goal - root_pos[:, :2]
         ).unsqueeze(1) * frac
@@ -2311,16 +2564,11 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         return along, heading.unsqueeze(-1).expand(-1, steps)
 
     def _command(self) -> Tensor:
-        """The velocity the goal implies -- for the inherited readout only.
-
-        Never drives anything. Reported against the nearest lead time, so a
-        distant ball shows a large implied command; that is honest, it IS what
-        the target asks for.
-        """
-        root_state = self.env.simulator.get_root_state()
-        delta = self._belief_xy() - root_state.root_pos[:, :2]
+        """The velocity the goal implies -- for the readout and the corpus
+        height only. Never drives anything."""
+        delta = self._belief_xy() - self._root_pos[:, :2]
         rng = torch.linalg.norm(delta, dim=-1)
-        heading = rotations.calc_heading(root_state.root_rot, True)
+        heading = rotations.calc_heading(self._root_rot, True)
         goal_heading = torch.atan2(delta[:, 1], delta[:, 0])
         error = torch.atan2(
             torch.sin(goal_heading - heading), torch.cos(goal_heading - heading)
@@ -2329,3 +2577,22 @@ class MaskedMimicGoalControl(MaskedMimicSteeringControl):
         return torch.stack(
             [rng / horizon, error / horizon, torch.zeros_like(rng)], dim=-1
         )
+
+    # ------------------------------------------------------------------
+    # Visualization
+    # ------------------------------------------------------------------
+
+    def get_markers_state(self, state: RobotState) -> Dict[str, MarkerState]:
+        if (
+            not self.config.show_target_markers
+            or self.inputs.headless
+            or not self._initialized
+        ):
+            return {}
+        n, steps = self.inputs.num_envs, self.config.num_masked_future_steps
+        return {
+            "mm_steering_targets": MarkerState(
+                translation=self._marker_target_pos.view(n, -1, 3).clone(),
+                orientation=self._identity_quat.view(1, 1, 4).repeat(n, steps, 1),
+            ),
+        }

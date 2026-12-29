@@ -29,16 +29,15 @@ the minimum seen rather than the distance at spawn.
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import Any, Dict, Optional
 
 import torch
 from torch import Tensor
 
-from protomotions.envs.context_views import EnvContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
+from protomotions.envs.control.task_inputs import TaskInputs
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
 
 
 def nearest_neighbour(root_xy: Tensor) -> Tensor:
@@ -75,33 +74,31 @@ class EnvSeparationProbe(ControlComponent):
 
     config: EnvSeparationProbeConfig
 
-    def __init__(self, config: EnvSeparationProbeConfig, env: "BaseEnv"):
-        super().__init__(config, env)
+    def __init__(self, config: EnvSeparationProbeConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
         self._steps = 0
         self._closest_ever = float("inf")
         self._breaches = 0
         self._samples = 0
         self._warned = False
 
-    def reset(self, env_ids: Tensor):
-        pass
-
-    def populate_context(self, ctx: EnvContext) -> None:
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
         """Measurement only: publishes nothing."""
+        return {}
 
-    def _nearest(self) -> Tensor:
-        return nearest_neighbour(
-            self.env.simulator.get_root_state().root_pos[:, :2]
-        )
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
+        self._measure(state)
+        return {}
 
-    def step(self):
-        if self.env.num_envs < 2 or self.config.report_every_steps <= 0:
+    def _measure(self, state: RobotState) -> None:
+        num_envs = self.inputs.num_envs
+        if num_envs < 2 or self.config.report_every_steps <= 0:
             return
-        nearest = self._nearest()
+        nearest = nearest_neighbour(state.root_pos[:, :2])
         closest = float(nearest.min())
         self._closest_ever = min(self._closest_ever, closest)
         self._breaches += int((nearest < self.config.warn_below_m).sum())
-        self._samples += self.env.num_envs
+        self._samples += num_envs
         self._steps += 1
 
         if closest < self.config.warn_below_m and not self._warned:

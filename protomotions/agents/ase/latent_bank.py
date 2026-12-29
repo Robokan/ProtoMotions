@@ -49,6 +49,7 @@ def encode_clip(
     root_height_obs: bool = True,
     observe_contacts: bool = False,
     body_ids: Optional[List[int]] = None,
+    anchor_body_index: int = 0,
     device: str = "cpu",
 ) -> Tensor:
     """Mean encoder latent over a clip, projected to the unit hypersphere.
@@ -58,7 +59,10 @@ def encode_clip(
     The mean of unit vectors is not a unit vector, hence the renormalize --
     the LLC only ever sees latents on the sphere (ASE.sample_latents).
     """
-    from protomotions.envs.obs import compute_historical_max_coords_from_motion_lib
+    from protomotions.envs.obs.humanoid_historical import (
+        compute_historical_max_coords_from_motion_lib,
+    )
+    from protomotions.envs.steps import normalize_steps
 
     length = float(motion_lib.get_motion_length(
         torch.tensor([motion_id], device=device)).item())
@@ -70,8 +74,9 @@ def encode_clip(
         motion_lib=motion_lib,
         motion_ids=ids,
         motion_times=times,
-        num_state_history_steps=history_steps,
+        history_steps=normalize_steps(history_steps),
         dt=dt,
+        anchor_body_index=anchor_body_index,
         local_obs=local_obs,
         root_height_obs=root_height_obs,
         observe_contacts=observe_contacts,
@@ -138,6 +143,7 @@ def _main() -> None:
             history_steps=args.history_steps, dt=dt,
             root_height_obs=not args.no_root_height,
             body_ids=getattr(rc, "disc_bodies_subset", None) and None,
+            anchor_body_index=int(getattr(rc, "anchor_body_index", 0) or 0),
             device=args.device,
         )
         print(f"encoded '{name}' from clip {clip}: |z|={bank[name].norm():.3f}")

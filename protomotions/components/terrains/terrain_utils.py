@@ -73,9 +73,10 @@ def get_height_maps_jit(
     # action distribution hundreds of steps later, with a traceback that says
     # nothing about terrain. Sampling the nearest edge is the right fallback:
     # the reading stays finite and the episode ends on its own terms.
+    # The far edge is shape-1 (px clips to shape-2 below, so fx stays in [0, 1]).
     points = torch.nan_to_num(points, nan=0.0, posinf=0.0, neginf=0.0)
-    max_x = float(height_samples.shape[0] - 2)
-    max_y = float(height_samples.shape[1] - 2)
+    max_x = float(height_samples.shape[0] - 1)
+    max_y = float(height_samples.shape[1] - 1)
     points = torch.stack(
         [
             points[..., 0].clamp(0.0, max_x),

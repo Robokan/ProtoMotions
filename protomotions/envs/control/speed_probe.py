@@ -9,16 +9,14 @@ is slow AT THIS TASK". It drives nothing and publishes no context.
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import Any, Dict, Optional
 
 import torch
 from torch import Tensor
 
-from protomotions.envs.context_views import EnvContext
 from protomotions.envs.control.base import ControlComponent, ControlComponentConfig
-
-if TYPE_CHECKING:
-    from protomotions.envs.base_env.env import BaseEnv
+from protomotions.envs.control.task_inputs import TaskInputs
+from protomotions.simulator.base_simulator.simulator_state import RobotState
 
 
 @dataclass
@@ -36,21 +34,19 @@ class RootSpeedProbe(ControlComponent):
 
     config: RootSpeedProbeConfig
 
-    def __init__(self, config: RootSpeedProbeConfig, env: "BaseEnv"):
-        super().__init__(config, env)
-        self._samples = []
+    def __init__(self, config: RootSpeedProbeConfig, inputs: TaskInputs):
+        super().__init__(config, inputs)
+        # Speeds pooled over envs and steps for the readout only (plain
+        # floats: not per-env task state).
+        self._samples: list = []
 
-    def reset(self, env_ids: Tensor):
-        pass
-
-    def step(self):
+    def advance(self, state: RobotState) -> Dict[str, Tensor]:
         if self.config.report_every_steps <= 0:
-            return
-        root = self.env.simulator.get_root_state()
-        self._samples.append(root.root_vel[:, :2].norm(dim=-1).flatten())
+            return {}
+        self._samples.extend(state.root_vel[:, :2].norm(dim=-1).flatten().tolist())
         if len(self._samples) < self.config.report_every_steps:
-            return
-        s = torch.cat(self._samples)
+            return {}
+        s = torch.tensor(self._samples)
         q = lambda p: float(s.quantile(p))
         print(
             f"[{self.config.label}] achieved root speed over {len(s)} samples: "
@@ -59,6 +55,8 @@ class RootSpeedProbe(ControlComponent):
             flush=True,
         )
         self._samples = []
+        return {}
 
-    def populate_context(self, ctx: EnvContext) -> None:
+    def publish(self, env_ids: Optional[Tensor]) -> Dict[str, Any]:
         """Measurement only: publishes nothing."""
+        return {}

@@ -46,7 +46,10 @@ dropping hands, finger details, face joints, and toe ends.
 
    An example Kimodo-generated SOMA ``.npz`` file is included at
    ``data/soma-kimodo-generated/`` so you can try the pipeline without
-   running Kimodo yourself.
+   running Kimodo yourself. Its converted output,
+   ``data/soma-kimodo-generated/proto/output.motion``, is shipped too, and the
+   converter skips any motion whose ``.motion`` file already exists, so pass
+   ``--force-remake`` to see the conversion run on the shipped example.
 
 **Convert a directory of NPZ files:**
 
@@ -56,7 +59,8 @@ dropping hands, finger details, face joints, and toe ends.
        --input-dir data/soma-kimodo-generated/ \
        --output-dir data/soma-kimodo-generated/proto \
        --input-fps 30 \
-       --output-fps 30
+       --output-fps 30 \
+       --force-remake
 
 **Key arguments:**
 
@@ -89,10 +93,12 @@ observations during training (e.g., contact-aware tracking rewards).
 G1 Skeleton Motions (.csv)
 --------------------------
 
-Kimodo can also generate motions for the Unitree G1 skeleton as CSV files.
-These use a different convention from the BONES-SEED retargeted CSVs: positions
-are in meters, root orientation is a wxyz quaternion, joint angles are in radians,
-and there is no header row or frame index column.
+Kimodo and `ARDY <https://github.com/nv-tlabs/ardy>`_ can generate motions for
+the Unitree G1 skeleton as CSV files. Both use a different convention from the
+BONES-SEED retargeted CSVs: positions are in meters, root orientation is a wxyz
+quaternion, joint angles are in radians, and there is no header row or frame
+index column. Kimodo generates motion at 30 fps, while ARDY generates motion at
+25 fps.
 
 .. note::
 
@@ -100,7 +106,7 @@ and there is no header row or frame index column.
    included at ``data/g1-kimodo-generated/`` so you can try the pipeline. 
    These are also the same motions on Kimodo front page showing real G1 deployment.
 
-**Convert a directory of CSV files:**
+**Convert a directory of Kimodo CSV files:**
 
 .. code-block:: bash
 
@@ -116,18 +122,41 @@ and there is no header row or frame index column.
        --no-has-frame-column \
        --force-remake
 
+**Convert a directory of ARDY CSV files:**
+
+Place ARDY-generated G1 CSV files under ``data/g1-ardy-generated/`` and run:
+
+.. code-block:: bash
+
+   python data/scripts/convert_g1_csv_to_proto.py \
+       --input-dir data/g1-ardy-generated/ \
+       --output-dir data/g1-ardy-generated/proto \
+       --input-fps 25 \
+       --output-fps 25 \
+       --pos-units m \
+       --rot-format quat_wxyz \
+       --joint-units rad \
+       --no-has-header \
+       --no-has-frame-column \
+       --force-remake
+
 **Package and verify:**
 
 .. code-block:: bash
 
-   # Package
+   # Package Kimodo motions
    python protomotions/components/motion_lib.py \
        --motion-path data/g1-kimodo-generated/proto/ \
        --output-file data/g1-kimodo-generated/kimodo_g1_motions.pt
 
-   # Visualize
+   # Package ARDY motions
+   python protomotions/components/motion_lib.py \
+       --motion-path data/g1-ardy-generated/proto/ \
+       --output-file data/g1-ardy-generated/ardy_g1_motions.pt
+
+   # Visualize ARDY motions
    python examples/motion_libs_visualizer.py \
-       --motion_files data/g1-kimodo-generated/kimodo_g1_motions.pt \
+       --motion_files data/g1-ardy-generated/ardy_g1_motions.pt \
        --robot g1 \
        --simulator isaacgym
 
@@ -136,17 +165,23 @@ Example: Text to Physics-Based Motion
 
 A typical end-to-end workflow using the G1 robot:
 
-1. **Generate** motions with Kimodo from text prompts
+1. **Generate** motions with Kimodo or ARDY from text prompts
 2. **Convert** to ProtoMotions format
 3. **Package** into a MotionLib ``.pt`` file
 4. **Train** a physics-based policy to track the generated motions
 5. **Deploy** the policy to a real robot or test in simulation
 
+Step 4 runs on IsaacGym with ``mimic/mlp_no_contact.py`` rather than
+``mimic/mlp.py``: IsaacGym's GPU pipeline reports one combined force per body,
+so it cannot run a recipe that declares contact bodies. On IsaacLab use
+``mimic/mlp.py``.
+
 .. code-block:: bash
 
-   # Step 1: Generate with Kimodo (see Kimodo docs)
-   # Output: kimodo_output/*.csv (G1 skeleton, 30 fps)
-   # Example CSVs are included at data/g1-kimodo-generated/
+   # Step 1: Generate with Kimodo or ARDY (see the respective generator docs)
+   # Kimodo output: kimodo_output/*.csv (G1 skeleton, 30 fps)
+   # ARDY output: data/g1-ardy-generated/*.csv (G1 skeleton, 25 fps)
+   # This example uses Kimodo; see the ARDY conversion command above.
 
    # Step 2: Convert (Kimodo G1 CSV format)
    python data/scripts/convert_g1_csv_to_proto.py \
@@ -165,7 +200,7 @@ A typical end-to-end workflow using the G1 robot:
    python protomotions/train_agent.py \
        --robot-name g1 \
        --simulator isaacgym \
-       --experiment-path examples/experiments/mimic/mlp.py \
+       --experiment-path examples/experiments/mimic/mlp_no_contact.py \
        --experiment-name kimodo_g1 \
        --motion-file data/g1-kimodo-generated/kimodo_g1_motions.pt \
        --num-envs 4096 \
@@ -196,9 +231,9 @@ Supported Skeleton Formats
      - 77
      - ``convert_soma23_npz_to_proto.py``
      - ``soma23``
-   * - Kimodo G1
+   * - Kimodo / ARDY G1
      - ``.csv``
-     - 23 DOFs
+     - 29 DOFs
      - ``convert_g1_csv_to_proto.py``
      - ``g1``
    * - BONES-SEED BVH
@@ -208,7 +243,7 @@ Supported Skeleton Formats
      - ``soma23``
    * - BONES-SEED G1 CSV
      - ``.csv``
-     - 23 DOFs
+     - 29 DOFs
      - ``convert_g1_csv_to_proto.py``
      - ``g1``
 

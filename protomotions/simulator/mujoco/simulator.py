@@ -4,6 +4,8 @@
 """MuJoCo CPU-only simulator implementation."""
 
 import atexit
+from contextlib import nullcontext
+from functools import cached_property
 import logging
 import os
 import tempfile
@@ -20,6 +22,7 @@ from protomotions.simulator.base_simulator.config import (
     MarkerState,
     ProjectileConfig,
     SimBodyOrdering,
+    VisualizationMarkerConfig,
 )
 from protomotions.simulator.base_simulator.simulator import Simulator
 from protomotions.simulator.base_simulator.simulator_state import (
@@ -30,11 +33,47 @@ from protomotions.simulator.base_simulator.simulator_state import (
     StateConversion,
 )
 from protomotions.simulator.mujoco.config import MujocoSimulatorConfig
+from protomotions.simulator.mujoco.keyboard import MujocoViewerKeyboard
+from protomotions.simulator.mujoco.recording import (
+    recording_dimensions,
+    render_viewport,
+)
+
+
+# Names accepted by MujocoSimParams.integrator
+_INTEGRATORS = {
+    "euler": mujoco.mjtIntegrator.mjINT_EULER,
+    "rk4": mujoco.mjtIntegrator.mjINT_RK4,
+    "implicit": mujoco.mjtIntegrator.mjINT_IMPLICIT,
+    "implicitfast": mujoco.mjtIntegrator.mjINT_IMPLICITFAST,
+}
 
 
 def _to_torch_f32(arr: np.ndarray) -> torch.Tensor:
     """Convert numpy array to float32 torch tensor."""
     return torch.from_numpy(arr.astype(np.float32))
+
+
+# A free joint's qvel[3:6] is angular velocity in the BODY frame, while its qvel[0:3]
+# is linear velocity in the world frame. ProtoMotions' root_ang_vel is world-frame, so
+# every read and write of qvel[3:6] goes through these two helpers.
+def _world_to_body(quat_wxyz: np.ndarray, vec: np.ndarray) -> np.ndarray:
+    """Express a world-frame vector in the frame of a body oriented by quat_wxyz."""
+    quat = np.asarray(quat_wxyz, dtype=np.float64)
+    inverse = quat * np.array([1.0, -1.0, -1.0, -1.0]) / np.linalg.norm(quat)
+    out = np.zeros(3)
+    mujoco.mju_rotVecQuat(out, np.asarray(vec, dtype=np.float64), inverse)
+    return out
+
+
+def _body_to_world(quat_wxyz: np.ndarray, vec: np.ndarray) -> np.ndarray:
+    """Express a body-frame vector in the world frame, for a body oriented by quat_wxyz."""
+    quat = np.asarray(quat_wxyz, dtype=np.float64)
+    out = np.zeros(3)
+    mujoco.mju_rotVecQuat(
+        out, np.asarray(vec, dtype=np.float64), quat / np.linalg.norm(quat)
+    )
+    return out
 
 
 class MujocoSimulator(Simulator):
@@ -59,6 +98,14 @@ class MujocoSimulator(Simulator):
         scene_lib,
     ) -> None:
         """Initialize MuJoCo simulator shell."""
+        if (
+            config.domain_randomization is not None
+            and config.domain_randomization.body_mass is not None
+        ):
+            raise NotImplementedError(
+                "MuJoCo does not support body-mass domain randomization."
+            )
+
         assert device.type == "cpu", "MuJoCo simulator only supports CPU device"
         assert config.num_envs == 1, "MuJoCo simulator only supports num_envs=1"
         assert scene_lib.num_scenes() == 0, "MuJoCo simulator does not support scenes"
@@ -76,12 +123,13 @@ class MujocoSimulator(Simulator):
         self.data: Optional[mujoco.MjData] = None
         self.viewer = None
         self._viewer_initialized = False
+        self._viewer_keyboard = MujocoViewerKeyboard()
 
         # Cached control parameters
         self._kp = None  # [num_dofs] stiffness in common DOF order
         self._kd = None  # [num_dofs] damping in common DOF order
         self._effort_limits = None  # [num_dofs] torque limits in common DOF order
-        self._last_applied_torques = None  # Track for _get_simulator_dof_forces
+        self._applied_dof_forces = None
         self._dof_to_actuator = None  # Mapping: sim DOF index -> actuator index
 
         # Explicit PD mode state (used when use_implicit_pd=False)
@@ -94,18 +142,16 @@ class MujocoSimulator(Simulator):
         self._num_actuated_dofs = self.robot_config.number_of_actions
         self._has_free_joint = not self.robot_config.asset.fix_base_link
 
-        # Action EMA filter: a_applied = alpha * a_policy + (1 - alpha) * a_prev
-        # Set alpha=1.0 to disable filtering, lower values = more smoothing
-        self._action_filter_alpha = 1.0
-        self._prev_pd_targets = None  # Initialized on first call
-
         # Debug counter
         self._step_count = 0
+        self._marker_overflow_warned = False
 
     @staticmethod
     def _load_mjcf_stripped(
         asset_path: str,
         projectile_config: Optional[ProjectileConfig] = None,
+        *,
+        fixed_root_body: Optional[str] = None,
     ) -> mujoco.MjModel:
         """Load MJCF from file, patching it for standalone MuJoCo use.
 
@@ -113,9 +159,43 @@ class MujocoSimulator(Simulator):
         1. Remove <sensor> elements (IMU, etc.) that may reference missing sites
         2. Add scene setup: visual settings, skybox, checkerboard ground, lighting
         3. Add projectile free-joint box bodies (if projectile_config provided)
+        4. Weld only fixed_root_body, when specified, at its authored pose
         """
         tree = ET.parse(asset_path)
         root = tree.getroot()
+
+        if fixed_root_body is not None:
+            # Weld only the named robot root; projectiles stay free.
+            root_body = next(
+                (
+                    body
+                    for body in root.findall("worldbody/body")
+                    if body.get("name") == fixed_root_body
+                ),
+                None,
+            )
+            if root_body is None:
+                raise ValueError(f"Fixed robot root body {fixed_root_body!r} not found")
+            free_joints = [
+                joint
+                for joint in root_body
+                if joint.tag == "freejoint"
+                or (joint.tag == "joint" and joint.get("type") == "free")
+            ]
+            if len(free_joints) != 1:
+                raise ValueError(
+                    f"Fixed robot root body {fixed_root_body!r} must have exactly "
+                    "one authored free joint"
+                )
+            root_body.remove(free_joints[0])
+            # Keep the named root available to friction setup and state readback.
+            # Its new static status must not let the compiler fuse it into world.
+            for compiler in root.findall("compiler"):
+                compiler.set("fusestatic", "false")
+            # Welding changes qpos/qvel dimensions. The adapter resets through
+            # ResetState and never consumes authored keyframes, so discard them.
+            for keyframe in root.findall("keyframe"):
+                root.remove(keyframe)
 
         # 1. Remove <sensor> elements
         for sensor_elem in root.findall("sensor"):
@@ -135,6 +215,7 @@ class MujocoSimulator(Simulator):
                 projectile_config.get_sizes(),
                 projectile_config.density,
                 projectile_config.hide_z,
+                projectile_config.hide_spacing,
             )
 
         # Write cleaned XML to a temp file in the same directory
@@ -160,6 +241,7 @@ class MujocoSimulator(Simulator):
         sizes: list,
         density: float,
         hide_z: float,
+        hide_spacing: float,
     ) -> None:
         """Add free-joint box bodies for projectiles to the MJCF worldbody."""
         worldbody = root.find("worldbody")
@@ -170,7 +252,7 @@ class MujocoSimulator(Simulator):
             s = str(sizes[i])
             body = ET.SubElement(worldbody, "body")
             body.set("name", f"projectile_{i}")
-            body.set("pos", f"0 0 {hide_z}")
+            body.set("pos", f"{i} {i} {hide_z - hide_spacing * i}")
             joint = ET.SubElement(body, "joint")
             joint.set("type", "free")
             geom = ET.SubElement(body, "geom")
@@ -276,16 +358,19 @@ class MujocoSimulator(Simulator):
     def _create_simulation(self) -> None:
         """Create the MuJoCo simulation environment."""
         # Load MJCF model
-        asset_root = self.robot_config.asset.asset_root
-        asset_file = self.robot_config.asset.asset_file_name
-        asset_path = os.path.join(asset_root, asset_file)
+        asset_path = self._get_robot_asset_path()
 
         # MJCF injection below needs _proj_config before _init_projectiles runs
         self._resolve_proj_config()
 
         log.info("Loading MuJoCo model from: %s", asset_path)
-        self.model = self._load_mjcf_stripped(asset_path, self._proj_config)
+        self.model = self._load_mjcf_stripped(
+            asset_path,
+            self._proj_config,
+            fixed_root_body=self._body_names[0] if not self._has_free_joint else None,
+        )
         self.data = mujoco.MjData(self.model)
+        self._set_robot_geom_friction()
 
         # Set timestep
         self.model.opt.timestep = 1.0 / self.config.sim.fps
@@ -293,11 +378,27 @@ class MujocoSimulator(Simulator):
             f"MuJoCo timestep: {self.model.opt.timestep:.4f}s ({self.config.sim.fps}Hz)"
         )
 
+        # Integrator: None keeps whatever the MJCF's <option> chose. getattr
+        # because sim params pickled before this field existed lack it.
+        integrator = getattr(self.config.sim, "integrator", None)
+        if integrator is not None:
+            if integrator not in _INTEGRATORS:
+                raise ValueError(
+                    f"Unknown MuJoCo integrator '{integrator}'; "
+                    f"expected one of {sorted(_INTEGRATORS)}"
+                )
+            self.model.opt.integrator = _INTEGRATORS[integrator]
+        integrator_name = mujoco.mjtIntegrator(self.model.opt.integrator).name
+        print(f"MuJoCo integrator: {integrator_name}")
+
         # Zero passive forces from MJCF (we handle PD control via actuators)
         self._zero_passive_forces()
 
         # Override armature and frictionloss from robot config
         self._override_joint_properties()
+
+        # ctrl must be the joint torque in every control mode
+        self._neutralize_actuator_gear()
 
         # Build actuator-to-DOF mapping
         self._build_actuator_mapping()
@@ -317,8 +418,11 @@ class MujocoSimulator(Simulator):
             print("  PD mode: EXPLICIT (manual PD at each substep, motor actuators)")
             self._configure_explicit_pd()
 
-        # Initialize torque tracking
-        self._last_applied_torques = np.zeros(self._num_actuated_dofs, dtype=np.float32)
+        # Initialize last-step effort readback.
+        self._applied_dof_forces = np.zeros(self._num_actuated_dofs)
+
+        # Armature edits leave derived constants stale; scratch data keeps qpos intact.
+        mujoco.mj_setConst(self.model, mujoco.MjData(self.model))
 
         # Run initial forward kinematics
         mujoco.mj_forward(self.model, self.data)
@@ -356,6 +460,12 @@ class MujocoSimulator(Simulator):
             self._proj_qpos_start,
             self._proj_qvel_start,
         )
+
+    def _set_robot_geom_friction(self) -> None:
+        """Set sliding friction on character geoms without changing the floor."""
+        robot_body_ids = {self.model.body(name).id for name in self._body_names}
+        geom_ids = np.flatnonzero(np.isin(self.model.geom_bodyid, list(robot_body_ids)))
+        self.model.geom_friction[geom_ids, 0] = self.config.default_robot_friction
 
     def _zero_passive_forces(self) -> None:
         """Zero out passive stiffness/damping from MJCF.
@@ -409,6 +519,62 @@ class MujocoSimulator(Simulator):
                     f"frictionloss -> 0.0"
                 )
 
+    def _neutralize_actuator_gear(self) -> None:
+        """Set every joint actuator's gear to 1 so that ctrl is the joint torque.
+
+        MJCF motors may carry a gear ratio (SMPL and SMPL-X use 500, SOMA23 and
+        AMP 50-250), and MuJoCo applies gear * actuator force to the joint.
+        ProtoMotions writes joint torques straight into ctrl, and the position
+        actuators built in _configure_actuators_for_pd compute the PD torque
+        themselves, so a non-unit gear multiplies every torque and its effort
+        limit by the gear, and also pulls a position actuator toward
+        target / gear instead of target. Any ctrl or force range the MJCF
+        declares is rescaled so it keeps the same meaning in joint units.
+
+        Only a positive scalar gear on a hinge or slide joint can be reset this
+        way, so anything else is rejected rather than guessed at.
+        """
+        is_joint = self.model.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT
+        for act_idx in np.flatnonzero(is_joint):
+            self._check_resettable_gear(act_idx)
+
+        gear = self.model.actuator_gear[:, 0].copy()
+        to_fix = np.flatnonzero(is_joint & (gear != 1.0))
+        if to_fix.size == 0:
+            return
+
+        for act_idx in to_fix:
+            g = gear[act_idx]
+            self.model.actuator_ctrlrange[act_idx] *= g
+            self.model.actuator_forcerange[act_idx] *= g
+        self.model.actuator_gear[to_fix] = 0.0
+        self.model.actuator_gear[to_fix, 0] = 1.0
+        print(
+            f"  Reset actuator gear to 1 on {to_fix.size} actuators "
+            f"(MJCF gears {sorted(set(gear[to_fix].tolist()))})"
+        )
+
+    def _check_resettable_gear(self, act_idx: int) -> None:
+        """Reject a joint actuator whose gear cannot be reset to a scalar 1."""
+        name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, act_idx)
+        # A Python int, not numpy's: from mujoco 3.16 on, `member == numpy_int`
+        # is False for an mjtJoint member, and that is the order `in` compares.
+        joint_type = int(self.model.jnt_type[self.model.actuator_trnid[act_idx, 0]])
+        if joint_type not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
+            raise ValueError(
+                f"MuJoCo actuator '{name}' drives a "
+                f"{mujoco.mjtJoint(joint_type).name} joint. This backend supports "
+                "actuators on hinge and slide joints only: a ball joint's gear is a "
+                "3D torque axis, not a scalar ratio, so it cannot be reset to 1."
+            )
+        gear = self.model.actuator_gear[act_idx, 0]
+        if gear <= 0.0:
+            raise ValueError(
+                f"MuJoCo actuator '{name}' has gear {gear:g}. This backend writes "
+                "joint torques into ctrl and needs a positive gear: a zero gear "
+                "disconnects the actuator, and a negative one flips the torque's sign."
+            )
+
     def _build_actuator_mapping(self) -> None:
         """Build mapping from sim DOF index to MuJoCo actuator index.
 
@@ -456,11 +622,9 @@ class MujocoSimulator(Simulator):
 
         for dof_name in self._dof_names:
             info = control_info[dof_name]
-            kp_list.append(info.stiffness)
-            kd_list.append(info.damping)
-            effort_list.append(
-                info.effort_limit if info.effort_limit is not None else 1000.0
-            )
+            kp_list.append(info.require("stiffness"))
+            kd_list.append(info.require("damping"))
+            effort_list.append(info.require("effort_limit"))
 
         self._kp = np.array(kp_list, dtype=np.float64)
         self._kd = np.array(kd_list, dtype=np.float64)
@@ -478,7 +642,8 @@ class MujocoSimulator(Simulator):
             biastype = mjBIAS_AFFINE (1)
 
         After this, data.ctrl[i] = target_position for actuator i.
-        MuJoCo handles the PD at every substep internally.
+        MuJoCo handles the PD at every substep internally. This relies on
+        _neutralize_actuator_gear having set the gear to 1.
         """
         from protomotions.robot_configs.base import ControlType
 
@@ -488,28 +653,20 @@ class MujocoSimulator(Simulator):
             )
             return
 
-        # Get PD gains in sim DOF order (matching actuator order via mapping)
-        dof_start = 6 if self._has_free_joint else 0
-
         for act_idx in range(self.model.nu):
             jnt_id = self.model.actuator_trnid[act_idx, 0]
-            dof_addr = self.model.jnt_dofadr[jnt_id]
-            dof_idx = dof_addr - dof_start  # index into common DOF arrays
-
-            # Find which common DOF this actuator controls
-            # dof_idx is in sim DOF order; find corresponding common DOF
-            # Use dof_convert_to_common if available, otherwise direct mapping
+            # The gains come from the robot's control_info keyed by joint name.
             jnt_name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, jnt_id)
-            if jnt_name in self.robot_config.control.control_info:
-                info = self.robot_config.control.control_info[jnt_name]
-                kp = info.stiffness
-                kd = info.damping
-                effort = info.effort_limit if info.effort_limit is not None else 1000.0
-            else:
-                # Fallback to common DOF order arrays
-                kp = self._kp[dof_idx]
-                kd = self._kd[dof_idx]
-                effort = self._effort_limits[dof_idx]
+            if jnt_name not in self.robot_config.control.control_info:
+                raise ValueError(
+                    f"MuJoCo actuator {act_idx} drives joint {jnt_name!r}, which "
+                    f"has no control_info; every actuated joint must be in the "
+                    f"robot's gains table"
+                )
+            info = self.robot_config.control.control_info[jnt_name]
+            kp = info.require("stiffness")
+            kd = info.require("damping")
+            effort = info.require("effort_limit")
 
             # Configure as position actuator:
             # force = gainprm[0] * ctrl + biasprm[0] + biasprm[1] * q + biasprm[2] * qd
@@ -553,7 +710,7 @@ class MujocoSimulator(Simulator):
             jnt_id = self.model.actuator_trnid[act_idx, 0]
             jnt_name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, jnt_id)
             if jnt_name in control_info:
-                effort = control_info[jnt_name].effort_limit or 1000.0
+                effort = control_info[jnt_name].require("effort_limit")
                 self.model.actuator_forcerange[act_idx, 0] = -effort
                 self.model.actuator_forcerange[act_idx, 1] = effort
                 self.model.actuator_forcelimited[act_idx] = 1
@@ -573,12 +730,11 @@ class MujocoSimulator(Simulator):
         if self._pd_targets_sim is None:
             return
 
-        if self._has_free_joint:
-            q = self.data.qpos[7:]
-            qd = self.data.qvel[6:]
-        else:
-            q = self.data.qpos[:]
-            qd = self.data.qvel[:]
+        # Projectile coordinates follow the robot's; keep them out of PD.
+        q_start = 7 if self._has_free_joint else 0
+        v_start = 6 if self._has_free_joint else 0
+        q = self.data.qpos[q_start : q_start + self._num_actuated_dofs]
+        qd = self.data.qvel[v_start : v_start + self._num_actuated_dofs]
 
         torques = self._kp_sim * (self._pd_targets_sim - q) - self._kd_sim * qd
         torques = np.clip(torques, -self._effort_limits_sim, self._effort_limits_sim)
@@ -593,9 +749,16 @@ class MujocoSimulator(Simulator):
             self.data,
             show_left_ui=False,
             show_right_ui=False,
-            key_callback=self._mujoco_key_callback,
+            key_callback=self._viewer_keyboard.on_key,
         )
         self._viewer_initialized = True
+        self._viewer_keyboard.capture(self.viewer)
+        self.user_interface.register_key(
+            ".",
+            owner="mujoco",
+            description="Toggle task / native viewer keys",
+            on_press=self._viewer_keyboard.toggle_native,
+        )
         # Ensure viewer is closed on exit to prevent hangs
         atexit.register(self._close_viewer)
 
@@ -606,7 +769,77 @@ class MujocoSimulator(Simulator):
         self.viewer.cam.trackbodyid = 1  # Track pelvis (first non-world body)
         self.viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
 
-        log.info("MuJoCo passive viewer launched (tracking body 1)")
+        log.info(
+            "MuJoCo viewer: click the viewer to use task keys. "
+            "Press '.' to toggle native viewer shortcuts."
+        )
+
+    @staticmethod
+    def _marker_radius(size: str) -> float:
+        """Map ProtoMotions marker sizes to MuJoCo debug geom radii."""
+        if size == "tiny":
+            return 0.007
+        if size == "small":
+            return 0.01
+        return 0.05
+
+    def _add_mujoco_marker_geom(
+        self,
+        scene: mujoco.MjvScene,
+        marker_type: str,
+        marker_size: str,
+        position: np.ndarray,
+        orientation: np.ndarray,
+        rgba: np.ndarray,
+    ) -> None:
+        """Append one marker debug geom to the MuJoCo viewer scene."""
+        if scene.ngeom >= scene.maxgeom:
+            if not self._marker_overflow_warned:
+                log.warning(
+                    "MuJoCo marker visualizer hit user_scn maxgeom=%d; "
+                    "some markers will be skipped.",
+                    scene.maxgeom,
+                )
+                self._marker_overflow_warned = True
+            return
+
+        geom = scene.geoms[scene.ngeom]
+        radius = self._marker_radius(marker_size)
+        identity_mat = np.eye(3, dtype=np.float64).reshape(-1)
+
+        if marker_type == "sphere":
+            mujoco.mjv_initGeom(
+                geom,
+                mujoco.mjtGeom.mjGEOM_SPHERE,
+                np.array([radius, radius, radius], dtype=np.float64),
+                position,
+                identity_mat,
+                rgba,
+            )
+        elif marker_type == "arrow":
+            direction = np.empty(3, dtype=np.float64)
+            mujoco.mju_rotVecQuat(
+                direction, np.array([1.0, 0.0, 0.0], dtype=np.float64), orientation
+            )
+            mujoco.mjv_initGeom(
+                geom,
+                mujoco.mjtGeom.mjGEOM_ARROW,
+                np.zeros(3, dtype=np.float64),
+                position,
+                identity_mat,
+                rgba,
+            )
+            mujoco.mjv_connector(
+                geom,
+                mujoco.mjtGeom.mjGEOM_ARROW,
+                radius,
+                position,
+                position + direction,
+            )
+        else:
+            raise ValueError(f"Marker type {marker_type} not supported")
+
+        scene.ngeom += 1
 
     def _close_viewer(self) -> None:
         """Close the viewer if it's still running."""
@@ -671,7 +904,7 @@ class MujocoSimulator(Simulator):
             self.data.qpos[7 : 7 + self._num_actuated_dofs] = dof_pos
 
             self.data.qvel[0:3] = root_vel
-            self.data.qvel[3:6] = root_ang_vel
+            self.data.qvel[3:6] = _world_to_body(root_rot, root_ang_vel)
             self.data.qvel[6 : 6 + self._num_actuated_dofs] = dof_vel
         else:
             self.data.qpos[: self._num_actuated_dofs] = dof_pos
@@ -683,11 +916,28 @@ class MujocoSimulator(Simulator):
 
         # Recompute forward kinematics
         mujoco.mj_forward(self.model, self.data)
+        self._applied_dof_forces.fill(0.0)
 
     def _apply_torques_to_ctrl(self, torques_sim_order: np.ndarray) -> None:
         """Write torques (in sim DOF order) to data.ctrl (in actuator order)."""
         self.data.ctrl[self._dof_to_actuator] = torques_sim_order
-        self._last_applied_torques = torques_sim_order.copy()
+
+    def save_backend_state(self) -> Dict[str, torch.Tensor]:
+        """Save the last step's effort independently of later steps and resets."""
+        return {
+            "applied_dof_forces": torch.from_numpy(self._applied_dof_forces.copy())
+        }
+
+    def restore_backend_state(self, state: Dict[str, torch.Tensor]) -> None:
+        """Restore the saved effort after reset has written the physical state."""
+        saved = state["applied_dof_forces"]
+        if (
+            saved.shape != self._applied_dof_forces.shape
+            or saved.dtype != torch.float64
+            or saved.device.type != "cpu"
+        ):
+            raise ValueError("MuJoCo effort snapshot does not match the simulator")
+        self._applied_dof_forces[:] = saved.numpy()
 
     def _physics_step(self) -> None:
         """Execute physics step with decimation.
@@ -697,40 +947,58 @@ class MujocoSimulator(Simulator):
           - Explicit: We recompute PD torques at each substep (1kHz), matching
             RoboJuDo and real hardware PD loops.
 
-        For TORQUE/PROPORTIONAL modes, torques are applied once and held constant.
+        For TORQUE/PROPORTIONAL modes, torques are applied once and held constant
+        without latency randomization; with latency enabled, they are refreshed
+        at each substep to interpolate the action.
         """
         from protomotions.robot_configs.base import ControlType
 
+        self._poll_keyboard_events()
+        latency_enabled = self._max_action_latency_ms > 0.0
+
         # Apply control (base class calls _apply_simulator_pd_targets
         # or _apply_simulator_torques which write to data.ctrl)
-        self._apply_control()
+        if not latency_enabled:
+            self._apply_control()
 
         use_implicit_pd = getattr(self.config, "use_implicit_pd", True)
         use_explicit_substep_pd = (
-            not use_implicit_pd
-            and self.control_type == ControlType.BUILT_IN_PD
+            not use_implicit_pd and self.control_type == ControlType.BUILT_IN_PD
         )
 
         if use_explicit_substep_pd:
             # Explicit PD: recompute torques from current state at each substep
             for _ in range(self.decimation):
+                if latency_enabled:
+                    self._apply_control()
                 self._recompute_explicit_pd()
                 # print("Recomputed explicit PD torques")
                 mujoco.mj_step(self.model, self.data)
         else:
             # Implicit PD (position actuators) or TORQUE/PROPORTIONAL mode
             for _ in range(self.decimation):
+                if latency_enabled:
+                    self._apply_control()
                 mujoco.mj_step(self.model, self.data)
 
+        # Keep the effort the final substep applied before mj_forward evaluates
+        # the actuators again at the newly integrated state.
+        self._capture_applied_dof_forces()
+        # mj_step integrates qpos/qvel after its forward pass. Recompute both
+        # poses and velocities at the new state before observations read them;
+        # mj_kinematics alone would still leave velocity-dependent fields stale.
+        mujoco.mj_forward(self.model, self.data)
         self._step_count += 1
 
         # Periodic state monitoring
         if self._step_count % 100 == 1:
             self._print_state_debug()
 
-        # Sync viewer if active
-        if self.viewer is not None and self._viewer_initialized:
-            self.viewer.sync()
+    def _poll_keyboard_events(self) -> None:
+        """Forward queued application keys before the next physics step."""
+        for key in self._viewer_keyboard.drain_presses():
+            if key == "." or not self._viewer_keyboard.native:
+                self.user_interface.handle_key_press(key)
 
     def _print_state_debug(self) -> None:
         """Print state summary for debugging."""
@@ -741,8 +1009,9 @@ class MujocoSimulator(Simulator):
             dof_pos = self.data.qpos[7 : 7 + self._num_actuated_dofs]
             dof_vel = self.data.qvel[6 : 6 + self._num_actuated_dofs]
         else:
-            root_pos = np.zeros(3)
-            root_quat = np.array([1, 0, 0, 0])
+            root_body = self.model.body(self._body_names[0]).id
+            root_pos = self.data.xpos[root_body]
+            root_quat = self.data.xquat[root_body]
             root_vel = np.zeros(3)
             dof_pos = self.data.qpos[: self._num_actuated_dofs]
             dof_vel = self.data.qvel[: self._num_actuated_dofs]
@@ -776,7 +1045,7 @@ class MujocoSimulator(Simulator):
         ang_vel = angular_velocity[0].cpu().numpy()
 
         self.data.qvel[0:3] += lin_vel
-        self.data.qvel[3:6] += ang_vel
+        self.data.qvel[3:6] += _world_to_body(self.data.qpos[3:7], ang_vel)
 
     def _get_simulator_root_state(
         self, env_ids: Optional[torch.Tensor] = None
@@ -786,10 +1055,12 @@ class MujocoSimulator(Simulator):
             root_pos = self.data.qpos[0:3].copy()
             root_rot = self.data.qpos[3:7].copy()
             root_vel = self.data.qvel[0:3].copy()
-            root_ang_vel = self.data.qvel[3:6].copy()
+            root_ang_vel = _body_to_world(root_rot, self.data.qvel[3:6])
         else:
-            root_pos = np.zeros(3, dtype=np.float32)
-            root_rot = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            # A welded root keeps its authored pose, not the world origin.
+            root_body = self.model.body(self._body_names[0]).id
+            root_pos = self.data.xpos[root_body].copy()
+            root_rot = self.data.xquat[root_body].copy()
             root_vel = np.zeros(3, dtype=np.float32)
             root_ang_vel = np.zeros(3, dtype=np.float32)
 
@@ -809,9 +1080,20 @@ class MujocoSimulator(Simulator):
         body_pos = self.data.xpos[1 : 1 + nb, :].copy()
         body_rot = self.data.xquat[1 : 1 + nb, :].copy()
 
-        # cvel is [ang_vel(3), lin_vel(3)]
-        body_ang_vel = self.data.cvel[1 : 1 + nb, 0:3].copy()
-        body_vel = self.data.cvel[1 : 1 + nb, 3:6].copy()
+        # cvel is expressed about the kinematic tree's COM, not each body.
+        # XBODY gives velocity at xpos (not the inertial COM), in world axes.
+        body_velocity = np.empty((nb, 6), dtype=np.float64)
+        for index in range(nb):
+            mujoco.mj_objectVelocity(
+                self.model,
+                self.data,
+                mujoco.mjtObj.mjOBJ_XBODY,
+                index + 1,
+                body_velocity[index],
+                0,
+            )
+        body_ang_vel = body_velocity[:, :3]
+        body_vel = body_velocity[:, 3:]
 
         return RobotState(
             rigid_body_pos=_to_torch_f32(body_pos).unsqueeze(0),
@@ -838,14 +1120,25 @@ class MujocoSimulator(Simulator):
             state_conversion=StateConversion.SIMULATOR,
         )
 
+    def _capture_applied_dof_forces(self) -> None:
+        """Keep the robot joint effort from MuJoCo's last dynamics pass."""
+        start = 6 if self._has_free_joint else 0
+        joints = slice(start, start + self._num_actuated_dofs)
+        self._applied_dof_forces = (
+            self.data.qfrc_actuator[joints] + self.data.qfrc_applied[joints]
+        )
+
     def _get_simulator_dof_forces(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> RobotState:
-        """Get applied DOF forces (track from last control application)."""
-        dof_forces = self._last_applied_torques.copy()
+        """Return actuator and applied joint effort from the last physics step.
+
+        This includes implicit PD and engine force limits, excludes passive,
+        contact and constraint forces, and reads zero after reset until a step.
+        """
 
         return RobotState(
-            dof_forces=_to_torch_f32(dof_forces).unsqueeze(0),
+            dof_forces=_to_torch_f32(self._applied_dof_forces).unsqueeze(0),
             state_conversion=StateConversion.SIMULATOR,
         )
 
@@ -861,50 +1154,66 @@ class MujocoSimulator(Simulator):
 
         return lower_limits, upper_limits
 
-    def _get_simulator_bodies_contact_buf(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> RobotState:
-        """Extract contact forces from MuJoCo contact buffer (robot bodies only)."""
-        nb = self._num_robot_bodies
-        contact_forces = np.zeros((nb, 3), dtype=np.float32)
-
-        for i in range(self.data.ncon):
-            contact = self.data.contact[i]
-            geom1 = contact.geom1
-            geom2 = contact.geom2
-
-            body1 = self.model.geom_bodyid[geom1]
-            body2 = self.model.geom_bodyid[geom2]
-
-            c_array = np.zeros(6, dtype=np.float64)
-            mujoco.mj_contactForce(self.model, self.data, i, c_array)
-            contact_force_local = c_array[0:3]
-
-            frame = contact.frame.reshape(3, 3)
-            contact_force_world = frame.T @ contact_force_local
-
-            # Only accumulate for robot bodies (body_id 1..nb)
-            if 0 < body1 <= nb:
-                contact_forces[body1 - 1] += contact_force_world
-            if 0 < body2 <= nb:
-                contact_forces[body2 - 1] -= contact_force_world
-
-        return RobotState(
-            rigid_body_contact_forces=_to_torch_f32(contact_forces).unsqueeze(0),
-            state_conversion=StateConversion.SIMULATOR,
-        )
-
     def _get_simulator_object_root_state(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> ObjectState:
         """Return empty object state (no scene support)."""
         return ObjectState(state_conversion=StateConversion.SIMULATOR)
 
-    def _get_simulator_object_contact_buf(
-        self, env_ids: Optional[torch.Tensor] = None
-    ) -> ObjectState:
-        """Return empty object contact buffer (no scene support)."""
-        return ObjectState(state_conversion=StateConversion.SIMULATOR)
+    @cached_property
+    def _contact_geom_indices(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Resolve fixed model geom IDs into contact rows/columns once."""
+        # This backend supports flat terrain. World-attached obstacles and
+        # vertical planes are not the floor, even though their body ID is zero.
+        ground = set(
+            np.flatnonzero(
+                (self.model.geom_bodyid == 0)
+                & (self.model.geom_type == mujoco.mjtGeom.mjGEOM_PLANE)
+                & (self.data.geom_xmat[:, 8] > 1 - 1e-6)
+            )
+        )
+        if "terrain" in self.contact_layout.partner_index and not ground:
+            raise ValueError(
+                "MuJoCo contact matrices require a horizontal world ground plane"
+            )
+        rows = np.full(self.model.ngeom, -1, dtype=np.int64)
+        partners = np.full(self.model.ngeom, -1, dtype=np.int64)
+        layout = self.contact_layout
+        for name, row in layout.body_index.items():
+            geoms = self.model.geom_bodyid == self.model.body(name).id
+            rows[geoms] = row
+        for name, column in layout.partner_index.items():
+            category, _, target = name.partition("/")
+            if category == "terrain":
+                partners[list(ground)] = column
+            elif category == "robot":
+                partners[self.model.geom_bodyid == self.model.body(target).id] = column
+            elif category == "projectile":
+                body = self.model.body(f"projectile_{target}").id
+                partners[self.model.geom_bodyid == body] = column
+        # Scene objects are not supported by this backend. World-attached
+        # decorative/obstacle geoms are not silently classified as terrain.
+        return rows, partners
+
+    def _get_simulator_contact_forces(self) -> torch.Tensor:
+        rows, partners = self._contact_geom_indices
+        layout = self.contact_layout
+        forces = np.zeros(
+            (len(layout.body_index), len(layout.partner_index), 3), dtype=np.float64
+        )
+        contact_force = np.zeros(6, dtype=np.float64)
+        for index in range(self.data.ncon):
+            contact = self.data.contact[index]
+            a, b = contact.geom1, contact.geom2
+            mujoco.mj_contactForce(self.model, self.data, index, contact_force)
+            # MuJoCo's normal points from geom1 to geom2: the force acts
+            # positively on geom2 and negatively on geom1. Ignore friction.
+            normal_force = contact_force[0] * contact.frame[:3]
+            if rows[a] >= 0 and partners[b] >= 0:
+                forces[rows[a], partners[b]] -= normal_force
+            if rows[b] >= 0 and partners[a] >= 0:
+                forces[rows[b], partners[a]] += normal_force
+        return _to_torch_f32(forces).unsqueeze(0)
 
     def _apply_simulator_pd_targets(self, pd_targets: torch.Tensor) -> None:
         """Apply PD position targets.
@@ -918,14 +1227,6 @@ class MujocoSimulator(Simulator):
             recomputed at each substep in _physics_step via _recompute_explicit_pd.
         """
         targets = pd_targets[0].detach().cpu().numpy()
-
-        # Apply EMA filter
-        alpha = self._action_filter_alpha
-        if alpha < 1.0:
-            if self._prev_pd_targets is None:
-                self._prev_pd_targets = targets.copy()
-            targets = alpha * targets + (1.0 - alpha) * self._prev_pd_targets
-            self._prev_pd_targets = targets.copy()
 
         if getattr(self.config, "use_implicit_pd", True):
             # Implicit: write position targets to ctrl (MuJoCo handles PD)
@@ -1020,7 +1321,9 @@ class MujocoSimulator(Simulator):
             self.data.qpos[qp : qp + 3] = positions[i].cpu().numpy()
             self.data.qpos[qp + 3 : qp + 7] = rot_wxyz[i].cpu().numpy()
             self.data.qvel[qv : qv + 3] = velocities[i].cpu().numpy()
-            self.data.qvel[qv + 3 : qv + 6] = ang_velocities[i].cpu().numpy()
+            self.data.qvel[qv + 3 : qv + 6] = _world_to_body(
+                rot_wxyz[i].cpu().numpy(), ang_velocities[i].cpu().numpy()
+            )
 
             # Toggle collisions based on whether this is a hide or throw
             z_pos = positions[i, 2].item()
@@ -1034,27 +1337,24 @@ class MujocoSimulator(Simulator):
 
         mujoco.mj_forward(self.model, self.data)
 
-    def _mujoco_key_callback(self, keycode: int) -> None:
-        """Handle ASCII keyboard events from MuJoCo passive viewer.
-
-        MuJoCo special keys use non-ASCII key codes that do not correspond to
-        the string keys registered in ``UserInterface``. Ignore those codes so a
-        special key cannot be normalized into an unrelated Unicode character.
-        """
-        if keycode < 0 or keycode > 127:
-            return
-        self.user_interface.handle_key_event(chr(keycode), pressed=True)
-
     def _write_viewport_to_file(self, file_name: str) -> None:
-        """Render current view to file."""
-        renderer = mujoco.Renderer(self.model, height=480, width=640)
-        renderer.update_scene(self.data)
-        pixels = renderer.render()
+        """Save a frame using fixed clip dimensions and the live viewer state."""
+        viewer = self.viewer if self._viewer_initialized else None
+        lock = (
+            viewer.lock()
+            if viewer is not None and hasattr(viewer, "lock")
+            else nullcontext()
+        )
+        with lock:
+            # Encoders require a fixed frame size, even if the window resizes.
+            if self._user_recording_frame == 0:
+                self._recording_viewport_size = recording_dimensions(viewer)
+            width, height = self._recording_viewport_size
+            pixels = render_viewport(self.model, self.data, viewer, width, height)
 
         import matplotlib.pyplot as plt
 
         plt.imsave(file_name, pixels)
-        renderer.close()
 
     def _init_camera(self) -> None:
         """Initialize camera position and orientation."""
@@ -1064,8 +1364,53 @@ class MujocoSimulator(Simulator):
     def _update_simulator_markers(
         self, markers_state: Optional[Dict[str, MarkerState]] = None
     ) -> None:
-        """Update visualization markers (no-op for now)."""
-        pass
+        """Update visualization markers with MuJoCo debug geoms."""
+        if self.headless or self.viewer is None or not self._viewer_initialized:
+            return
+
+        marker_configs: Dict[str, VisualizationMarkerConfig] = (
+            self._visualization_markers or {}
+        )
+        lock = self.viewer.lock() if hasattr(self.viewer, "lock") else nullcontext()
+        with lock:
+            scene = self.viewer.user_scn
+            scene.ngeom = 0
+            if markers_state is None:
+                return
+
+            for marker_name, markers_state_item in markers_state.items():
+                if markers_state_item.translation.numel() == 0:
+                    continue
+                assert marker_name in marker_configs, (
+                    f"Marker {marker_name} passed to update_markers but not defined "
+                    "at instantiation"
+                )
+
+                marker_cfg = marker_configs[marker_name]
+                marker_pos = markers_state_item.translation.view(self.num_envs, -1, 3)
+                marker_quat = markers_state_item.orientation.view(self.num_envs, -1, 4)
+                marker_color = markers_state_item.color or marker_cfg.color
+                marker_rgba = np.array([*marker_color, 1.0], dtype=np.float32)
+                num_markers = min(marker_pos.shape[1], len(marker_cfg.markers))
+
+                for env_id in range(self.num_envs):
+                    for marker_id in range(num_markers):
+                        self._add_mujoco_marker_geom(
+                            scene=scene,
+                            marker_type=marker_cfg.type,
+                            marker_size=marker_cfg.markers[marker_id].size,
+                            position=marker_pos[env_id, marker_id]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                            .astype(np.float64),
+                            orientation=marker_quat[env_id, marker_id]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                            .astype(np.float64),
+                            rgba=marker_rgba,
+                        )
 
     def render(self) -> None:
         """Render current simulation state."""
@@ -1077,5 +1422,6 @@ class MujocoSimulator(Simulator):
             # interactions that switch the camera mode don't lose the robot.
             self.viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
             self.viewer.cam.trackbodyid = 1
+            self._viewer_keyboard.sync(self.viewer)
 
         super().render()

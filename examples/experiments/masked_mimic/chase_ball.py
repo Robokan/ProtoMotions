@@ -17,7 +17,13 @@ today:
     python protomotions/inference_agent.py \\
         --checkpoint results/go2_masked_mimic_v4/last.ckpt \\
         --experiment-path examples/experiments/masked_mimic/chase_ball.py \\
+        --inference-config examples/experiments/masked_mimic/chase_ball.py \\
         --simulator isaaclab --physics physx --num-envs 4
+
+(--experiment-path registers this file's flags; --inference-config runs its
+apply_inference_overrides after the checkpoint's own recipe hook, which is
+what installs the chase. Inference no longer runs the hook of the file named
+by --experiment-path.)
 
 No velocity command anywhere. MaskedMimic is natively conditioned on
 poses-at-times, so turning a goal into a velocity and re-integrating it back
@@ -33,15 +39,13 @@ those targets itself. Swap this component for the VLA later and nothing else
 in the task changes.
 
 The observation and reward for that learned version are already wired
-(target_obs_factory / target_reward_factory read ctx.target), they are simply
-unused while a script is doing the driving.
+(compute_target_obs / compute_target_rew read the ball's ``target.*``
+names), they are simply unused while a script is doing the driving.
 """
 
 import argparse
-import os
 
 from protomotions.robot_configs.base import RobotConfig
-from protomotions.simulator.base_simulator.config import SimulatorConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 
@@ -176,13 +180,11 @@ def _goal_config(args, **kwargs):
 
 def _steering():
     """The velocity-command harness this task steers through."""
-    import importlib.util
+    # A package import, not a path beside this file: a run directory holds only
+    # this recipe's copy (experiment_config.py), without its siblings.
+    from examples.experiments.masked_mimic import steering
 
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "steering.py")
-    spec = importlib.util.spec_from_file_location("masked_mimic_steering", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return steering
 
 
 def additional_experiment_arguments(parser: argparse.ArgumentParser):
@@ -440,27 +442,59 @@ def agent_config(robot_config: RobotConfig, env_config: EnvConfig, args):
     return _steering().agent_config(robot_config, env_config, args)
 
 
+def _trained_masked_mimic(cfg: EnvConfig):
+    """The checkpoint's own MaskedMimic control config (its prompt layout)."""
+    from protomotions.envs.control.masked_mimic_control import MaskedMimicControlConfig
+
+    trained = cfg.control_components.get("masked_mimic")
+    if not isinstance(trained, MaskedMimicControlConfig):
+        trained = next(
+            component
+            for component in cfg.control_components.values()
+            if isinstance(component, MaskedMimicControlConfig)
+        )
+    return trained
+
+
+def _prompt_fields(trained) -> dict:
+    """Every MaskedMimicControlConfig field of the trained config: the goal
+    control must publish the prompt the checkpoint was trained on (its
+    canvas -- anchor submasks, local / style / velocity modalities -- and its
+    target layout), so all of it carries over, not just the step count."""
+    from dataclasses import fields
+
+    from protomotions.envs.control.masked_mimic_control import MaskedMimicControlConfig
+
+    return {
+        f.name: getattr(trained, f.name)
+        for f in fields(MaskedMimicControlConfig)
+        if f.init and f.name != "_target_" and hasattr(trained, f.name)
+    }
+
+
 def _install_chase(cfg: EnvConfig, args: argparse.Namespace) -> None:
     """Put the ball in the scene and point the pursuit controller at it."""
     if _arg(args, "no_ball_frac") > 0 and not _arg(args, "unprivileged"):
         # Privileged sight is handed the ball's position whether or not it
         # is there, so the dog would chase an absent ball and answer yes.
         raise ValueError("--no-ball-frac needs --unprivileged")
-    from protomotions.envs.control.ball_chase import (
-        MaskedMimicGoalControlConfig,
-        ball_chase_target_config,
-    )
-    from protomotions.envs.component_factories import (
-        target_obs_factory,
-        target_reward_factory,
-    )
+    from protomotions.envs.control.ball_chase import ball_chase_target_config
+    from protomotions.envs.mdp_component import MdpComponent
+    from protomotions.envs.obs.target import compute_target_obs
+    from protomotions.envs.rewards.meta import RewardMeta
+    from protomotions.envs.rewards.task import compute_target_rew
 
-    # Reuse the steering harness only for the parts that are about MaskedMimic
-    # rather than about velocity: conditioned-body layout, target height,
-    # episode length, dropped clip-tracking terminations.
+    # What the steering harness contributed (steering.py's _install_steering)
+    # is about MaskedMimic, not about velocity, so it is done here directly:
+    # the trained prompt layout carried over, the roll-out's height / horizon
+    # / rotation options from the steering arguments, no clip-tracking
+    # terminations, spawn mid-gait, and an episode that does not end.
     steering = _steering()
-    steering._install_steering(cfg, args)
-    trained = cfg.control_components["masked_mimic"]
+    trained = _trained_masked_mimic(cfg)
+    prompt = _prompt_fields(trained)
+    cfg.termination_components = {}
+    if getattr(cfg, "motion_manager", None) is not None:
+        cfg.motion_manager.init_start_prob = 0.0
 
     # Order matters: the ball moves first, then the targets that lead to it are
     # built. ControlManager steps components in dict order.
@@ -483,13 +517,14 @@ def _install_chase(cfg: EnvConfig, args: argparse.Namespace) -> None:
         ),
         "masked_mimic": _goal_config(
             args,
-            num_masked_future_steps=trained.num_masked_future_steps,
-            future_steps=trained.future_steps,
-            bootstrap_on_episode_end=trained.bootstrap_on_episode_end,
-            horizon_sec=(_arg(args, "horizon_sec") or trained.horizon_sec),
-            height_mode=trained.height_mode,
-            condition_rotation=trained.condition_rotation,
-            report_every_steps=trained.report_every_steps,
+            **prompt,
+            horizon_sec=(
+                _arg(args, "horizon_sec") or steering._arg(args, "target_horizon_sec")
+            ),
+            height_mode=steering._arg(args, "height_mode"),
+            target_root_height=steering._arg(args, "target_root_height"),
+            condition_rotation=not steering._arg(args, "no_target_rotation"),
+            report_every_steps=steering._arg(args, "report_every"),
             target_component="ball",
             # Aim AT the ball; two feet is the success TEST, not the
             # destination. Aiming at the boundary parks the dog outside it.
@@ -582,9 +617,16 @@ def _install_chase(cfg: EnvConfig, args: argparse.Namespace) -> None:
 
     # Wired but unused while this component does the driving: these are what a
     # learned high-level policy (or a VLA fine-tune) would train against. The
-    # steering reward is dropped with the steering command it scored.
-    cfg.observation_components["target_obs"] = target_obs_factory()
-    cfg.reward_components = {"target_rew": target_reward_factory()}
+    # clip-tracking rewards go: nothing tracks a clip any more.
+    cfg.observation_components = dict(cfg.observation_components)
+    cfg.observation_components["target_obs"] = MdpComponent.from_kernel(compute_target_obs)
+    cfg.reward_components = {
+        "target_rew": MdpComponent.from_kernel(
+            compute_target_rew, meta=RewardMeta(weight=1.0)
+        )
+    }
+    # Drive around until the viewer is closed.
+    cfg.max_episode_length = 100000
 
 
 def _go2_camera_up() -> float:
@@ -708,22 +750,17 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     return cfg
 
 
-def apply_inference_overrides(
-    robot_cfg: RobotConfig,
-    simulator_cfg: SimulatorConfig,
-    env_cfg,
-    agent_cfg,
-    terrain_cfg,
-    motion_lib_cfg,
-    scene_lib_cfg,
-    args: argparse.Namespace,
-):
-    """inference_agent.py builds configs from the checkpoint pickle and calls
-    only this hook, so the task has to be installed here, not in env_config."""
-    _install_load_sensing(robot_cfg, args)
-    _install_camera(simulator_cfg, args)
-    _install_rooms(simulator_cfg, args)
-    if env_cfg is None:
+def apply_inference_overrides(configs, args: argparse.Namespace) -> None:
+    """Install the chase on the checkpoint's inference view.
+
+    Run as ``--inference-config`` (see the module docstring): after the
+    checkpoint's own recipe hook (transformer.py's clip playback), so what
+    that sets up for playing clips -- terminations, start-of-clip spawns --
+    is replaced here by the open-ended chase.
+    """
+    _install_load_sensing(configs.robot, args)
+    _install_camera(configs.simulator, args)
+    _install_rooms(configs.simulator, args)
+    if configs.env is None:
         return
-    _install_chase(env_cfg, args)
-    env_cfg.max_episode_length = 100000
+    _install_chase(configs.env, args)

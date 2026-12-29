@@ -11,10 +11,14 @@ See RAPTOR_TIGER_PLAN.md.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
-from protomotions.components.pose_lib import ControlInfo
+from protomotions.simulator.isaacgym.config import IsaacGymSimParams
+from protomotions.simulator.isaaclab.config import IsaacLabSimParams
+from protomotions.simulator.newton.config import NewtonSimParams
+from protomotions.simulator.mujoco.config import MujocoSimParams
 from protomotions.robot_configs.base import (
+    SimulatorParams,
     ControlConfig,
     ControlType,
     RobotAssetConfig,
@@ -67,6 +71,11 @@ CONTROL_OVERRIDES = {
 
 @dataclass
 class RaptorRobotConfig(RobotConfig):
+    # Anatomical forward is root-local -Y (the rig faces -Y at identity root,
+    # like soma23); measured with scripts/identify_robot_facing_axis.py, hand
+    # and foot pairs both at exactly -90 deg.
+    semantic_forward_axis_xy: Tuple[float, float] = (0.0, -1.0)
+
     common_naming_to_robot_body_names: Dict[str, List[str]] = field(
         default_factory=lambda: {
             "all_left_foot_bodies": ["LeftToeBase"],
@@ -141,18 +150,34 @@ class RaptorRobotConfig(RobotConfig):
     asset: RobotAssetConfig = field(
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/raptor.xml",
-            usd_asset_file_name="usd/raptor/raptor_flat.usda",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/Hips/",
             self_collisions=False,
         )
     )
 
     default_root_height: float = 0.51
-    contact_bodies: List[str] = None
+    contact_bodies: Optional[List[str]] = None
 
     control: ControlConfig = field(
         default_factory=lambda: ControlConfig(
             control_type=ControlType.BUILT_IN_PD,
             override_control_info=dict(CONTROL_OVERRIDES),
+        )
+    )
+
+    # 15 Hz policy -- PRESERVED, not chosen. This robot never declared
+    # simulation_params, so it ran on the old base defaults on every PhysX /
+    # Newton backend: fps=60, decimation=4, class-default solver = 15 Hz
+    # control on a 1/60 s physics step. Those exact blocks are restated here
+    # (decimation is now derived as fps // control_hz = 4). MuJoCo used to
+    # run its own class default (1000 fps / 20 = 50 Hz, a different control
+    # rate); it now runs the robot's 15 Hz at 960 fps with implicitfast.
+    control_hz: int = 15
+    simulation_params: SimulatorParams = field(
+        default_factory=lambda: SimulatorParams.humanoid(
+            15,
+            isaacgym=IsaacGymSimParams(fps=60),
+            isaaclab=IsaacLabSimParams(fps=60),
+            newton=NewtonSimParams(fps=60),
+            mujoco=MujocoSimParams(fps=960, integrator="implicitfast"),
         )
     )

@@ -7,6 +7,8 @@ from protomotions.envs.steering.command import (
     SteeringCommandControlConfig,
     compute_steering_command_obs,
     compute_steering_command_reward,
+    shape_command_to_achievable,
+    steering_command_for,
     steering_command_obs_factory,
     steering_command_reward_factory,
 )
@@ -17,6 +19,8 @@ __all__ = [
     "SteeringCommandControlConfig",
     "compute_steering_command_obs",
     "compute_steering_command_reward",
+    "shape_command_to_achievable",
+    "steering_command_for",
     "steering_command_obs_factory",
     "steering_command_reward_factory",
 ]

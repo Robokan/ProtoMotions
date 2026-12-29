@@ -18,10 +18,12 @@ import hashlib
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, Mapping, MutableMapping, Optional, Tuple, Union
 
 from filelock import FileLock
 
+from protomotions.assets import resolve_asset_root
 from protomotions.robot_configs.base import RobotAssetConfig
 
 # Process-local cache: avoids reconverting when multiple SceneCfg builds share
@@ -29,19 +31,23 @@ from protomotions.robot_configs.base import RobotAssetConfig
 _CONVERSION_CACHE: Dict[Tuple[Any, ...], str] = {}
 
 ConverterFactory = Callable[..., str]
-_MJCF_CONVERTER_CACHE_VERSION = "isaaclab3-d6-workaround-v3-textures"
-_DEFAULT_ASSET_ROOT = "protomotions/data/assets"
+# "-textures": fork suffix; conversions also run sanitize + texture binding.
 
 
-def _resolve_asset_root(asset_root: Optional[Union[str, os.PathLike]] = None) -> Path:
-    """Resolve a configured asset root without requiring protomotions.assets."""
-    if asset_root and str(asset_root) != _DEFAULT_ASSET_ROOT:
-        return Path(asset_root)
-    configured_root = os.environ.get("PROTOMOTIONS_ASSET_ROOT")
-    if configured_root:
-        return Path(configured_root).expanduser().resolve()
-    # isaaclab/utils/mjcf_to_usd.py -> protomotions/data/assets
-    return Path(__file__).resolve().parents[3] / "data" / "assets"
+def _isaacsim_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("isaacsim")
+    except PackageNotFoundError:
+        return "none"
+
+
+# The importer's output changes between Isaac Sim releases, so environments with
+# different releases must not share a converted USD.
+_MJCF_CONVERTER_CACHE_VERSION = (
+    f"isaaclab3-d6-marker-inertia-v4-textures-sim{_isaacsim_version()}"
+)
 
 
 def _absolute_path(path: Union[os.PathLike, str]) -> str:
@@ -55,7 +61,7 @@ def resolve_robot_mjcf_path(asset: RobotAssetConfig) -> str:
         raise ValueError("RobotAssetConfig.asset_file_name must be set to an MJCF path")
     asset_file_name = Path(asset.asset_file_name).expanduser()
     if not asset_file_name.is_absolute():
-        asset_file_name = _resolve_asset_root(asset.asset_root) / asset_file_name
+        asset_file_name = resolve_asset_root(asset.asset_root) / asset_file_name
     return _absolute_path(asset_file_name)
 
 
@@ -195,8 +201,8 @@ def _mjcf_fingerprint(path: str) -> Optional[str]:
             return
 
         compiler = root.find("compiler")
-        mesh_dir = compiler.get("meshdir", "") if compiler is not None else ""
-        texture_dir = compiler.get("texturedir", "") if compiler is not None else ""
+        mesh_dir = (compiler.get("meshdir", "") if compiler is not None else "")
+        texture_dir = (compiler.get("texturedir", "") if compiler is not None else "")
         for element in root.iter():
             reference = element.get("file")
             if not reference:
@@ -267,7 +273,13 @@ def default_mjcf_converter_factory(**cfg_kwargs: Any) -> str:
 
     install_isaaclab_mjcf_d6_workaround()
 
-    converter = MjcfConverter(MjcfConverterCfg(**cfg_kwargs))
+    from protomotions.simulator.base_simulator.robot_mass_properties import prepare_robot_mjcf
+
+    with TemporaryDirectory(prefix="protomotions-robot-usd-") as directory:
+        prepared_path = prepare_robot_mjcf(cfg_kwargs["asset_path"], directory)
+        converter = MjcfConverter(
+            MjcfConverterCfg(**{**cfg_kwargs, "asset_path": prepared_path})
+        )
     return _absolute_path(converter.usd_path)
 
 
@@ -367,11 +379,82 @@ def convert_mjcf_to_usd(
         usd_path = _absolute_path(converter_factory(**factory_kwargs))
         if Path(usd_path).is_file():
             sanitize_converted_mjcf_usd(usd_path)
+            restore_physx_joint_dynamics(usd_path)
             bind_mjcf_diffuse_textures(usd_path, cfg_kwargs["asset_path"])
         cache_store[key] = usd_path
         if Path(usd_path).is_file():
             _publish_completed_conversion(marker_path, usd_path)
         return usd_path
+
+
+def restore_physx_joint_dynamics(usd_path: str) -> int:
+    """Give the PhysX joints the MJCF's armature and friction loss again.
+
+    Isaac Sim 6.0's importer wrote ``physxJoint:armature`` / ``jointFriction``
+    into the ``physx`` variant. 6.2's writes only the engine-neutral
+    ``newton:armature`` / ``newton:friction``, which PhysX ignores, so a robot
+    that leaves armature to the asset would simulate with none. Copies the
+    neutral values onto joints that lack the PhysX ones; returns how many
+    joints were filled (0 for a 6.0 conversion).
+    """
+    from pxr import Sdf, Tf, Usd, UsdPhysics
+
+    try:
+        stage = Usd.Stage.Open(usd_path)
+    except Tf.ErrorException:
+        return 0  # not a USD layer; sanitize_converted_mjcf_usd reported it
+    root = stage.GetDefaultPrim() if stage else None
+    if not root:
+        return 0
+    physics = root.GetVariantSets().GetVariantSet("Physics")
+    if "physx" in physics.GetVariantNames():
+        # Selected in the session layer only: the file keeps its own default.
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            physics.SetVariantSelection("physx")
+    filled = 0
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdPhysics.Joint):
+            continue
+        values = {}
+        for neutral, physx in (
+            ("newton:armature", "physxJoint:armature"),
+            ("newton:friction", "physxJoint:jointFriction"),
+        ):
+            source, target = prim.GetAttribute(neutral), prim.GetAttribute(physx)
+            if source and source.Get() is not None and not (
+                target and target.HasAuthoredValue()
+            ):
+                values[physx] = source.Get()
+        if not values:
+            continue
+        if "PhysxJointAPI" not in prim.GetAppliedSchemas():
+            prim.AddAppliedSchema("PhysxJointAPI")
+        for name, value in values.items():
+            prim.CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+        filled += 1
+    if filled:
+        stage.GetRootLayer().Save()
+    return filled
+
+
+def physx_variants(usd_path: str) -> Optional[Dict[str, str]]:
+    """The spawn ``variants`` that make ``usd_path`` a PhysX asset.
+
+    A converted MJCF carries one joint layout per physics engine in its
+    ``Physics`` variant set. Only ``physx`` folds a body's x/y/z hinges into the
+    single D6 joint PhysX needs; Isaac Sim 6.2 leaves the engine-neutral
+    ``physics`` variant selected, on which PhysX keeps one hinge per body and
+    silently loses the other DOFs. None for a USD without that variant
+    (prebuilt, flat USDs).
+    """
+    from pxr import Usd
+
+    stage = Usd.Stage.Open(usd_path)
+    root = stage.GetDefaultPrim() if stage else None
+    if not root:
+        return None
+    names = root.GetVariantSets().GetVariantSet("Physics").GetVariantNames()
+    return {"Physics": "physx"} if "physx" in names else None
 
 
 def sanitize_converted_mjcf_usd(usd_path: str) -> None:
@@ -391,9 +474,18 @@ def sanitize_converted_mjcf_usd(usd_path: str) -> None:
     "could not find any bodies with contact reporter API". Flat pre-built
     USDs get the API on all bodies; this restores that parity.
     """
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+    from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdPhysics
 
-    stage = Usd.Stage.Open(usd_path)
+    try:
+        stage = Usd.Stage.Open(usd_path)
+    except Tf.ErrorException as error:
+        # Not a USD layer (e.g. an injected or dry-run converter's output):
+        # there is nothing to sanitize, and the conversion itself succeeded.
+        print(
+            f"[WARN] sanitize_converted_mjcf_usd: cannot open {usd_path} "
+            f"({type(error).__name__}); leaving it unsanitized"
+        )
+        return
     if stage is None:
         return
     for prim in stage.Traverse():

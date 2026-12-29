@@ -13,15 +13,16 @@ from protomotions.simulator.isaaclab.config import (
     IsaacLabSimParams,
     IsaacLabPhysXParams,
 )
-from protomotions.simulator.genesis.config import GenesisSimParams
-from protomotions.simulator.newton.config import NewtonSimParams
+from protomotions.simulator.mujoco.config import MujocoSimParams
 from protomotions.components.pose_lib import ControlInfo
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 
 @dataclass
 class SMPLXRobotConfig(RobotConfig):
+    semantic_forward_axis_xy: Tuple[float, float] = (1.0, 0.0)
+
     non_termination_contact_bodies: List[str] = field(
         default_factory=lambda: ["R_Ankle", "L_Ankle", "R_Toe", "L_Toe"]
     )
@@ -151,8 +152,6 @@ class SMPLXRobotConfig(RobotConfig):
     asset: RobotAssetConfig = field(
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/smplx_humanoid.xml",
-            usd_asset_file_name="usd/smplx_humanoid.usda",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/bodies/",
         )
     )
 
@@ -182,31 +181,26 @@ class SMPLXRobotConfig(RobotConfig):
         )
     )
 
+    control_hz: int = 30
+    # Each passed block replaces (not merges with) the humanoid template for its
+    # backend, so fields it omits are class defaults, not the humanoid tuning
+    # (smplx re-states the isaaclab PhysX and adds a larger GPU rigid-patch
+    # budget); newton falls back to the humanoid default (120 fps). implicitfast
+    # treats the PD damping implicitly, which keeps stiff gains on light links
+    # stable.
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
-            isaacgym=IsaacGymSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
+        default_factory=lambda: SimulatorParams.humanoid(
+            30,
+            isaacgym=IsaacGymSimParams(fps=60),
             isaaclab=IsaacLabSimParams(
                 fps=120,
-                decimation=4,
                 physx=IsaacLabPhysXParams(
                     num_position_iterations=4,
                     num_velocity_iterations=4,
                     max_depenetration_velocity=1,
-                    gpu_max_rigid_patch_count=5 * 2**17
+                    gpu_max_rigid_patch_count=5 * 2**17,
                 ),
             ),
-            genesis=GenesisSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
-            newton=NewtonSimParams(
-                fps=120,
-                decimation=4,
-            ),
+            mujoco=MujocoSimParams(fps=960, integrator="implicitfast"),
         )
     )

@@ -52,7 +52,7 @@ napoleon_include_special_with_doc = True
 napoleon_use_admonition_for_examples = False
 napoleon_use_admonition_for_notes = False
 napoleon_use_admonition_for_references = False
-napoleon_use_ivar = False
+napoleon_use_ivar = True
 napoleon_use_param = True
 napoleon_use_rtype = True
 napoleon_preprocess_types = False
@@ -134,7 +134,6 @@ mock_modules = [
     "isaacgym.gymutil",
     "isaacgym.gymtorch",
     "isaacgymenvs",
-    "genesis",
     "omni",
     "wandb",
     "hydra",
@@ -154,7 +153,6 @@ mock_modules = [
     "rich.progress",
     "skimage",
     "imageio",
-    "openmesh",
     "gym",
     "easydict",
     "dm_control",
@@ -201,7 +199,6 @@ autodoc_mock_imports = [
     "isaacgym",
     "isaacgymenvs",
     "omni",
-    "genesis",
     "wandb",
     "hydra",
     "omegaconf",
@@ -218,7 +215,6 @@ autodoc_mock_imports = [
     "rich",
     "skimage",
     "imageio",
-    "openmesh",
     "gym",
     "easydict",
     "dm_control",

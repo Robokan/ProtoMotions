@@ -28,6 +28,7 @@ from examples.experiments.amp.mlp import (  # noqa: F401  (loader re-exports)
     terrain_config,
     scene_lib_config,
     motion_lib_config,
+    configure_robot_and_simulator,
     apply_inference_overrides,
 )
 from examples.experiments.amp import mlp as _base
@@ -37,15 +38,18 @@ from protomotions.robot_configs.base import RobotConfig
 
 
 def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
-    from protomotions.envs.component_factories import backward_velocity_rew_factory
+    from protomotions.envs.mdp_component import MdpComponent
+    from protomotions.envs.rewards.meta import RewardMeta
+    from protomotions.envs.rewards.task import compute_backward_velocity_rew
 
     cfg = _base.env_config(robot_cfg, args)
 
     # Heading-relative, so turning around and walking forwards earns nothing.
     # Saturating ramp rather than a Gaussian: a Gaussian wide enough to accept
     # the corpus spread (-0.13..-0.43 m/s) also pays ~0.78 for standing still.
-    cfg.reward_components["backward_velocity"] = backward_velocity_rew_factory(
-        weight=getattr(args, "backward_weight", 1.0),
+    cfg.reward_components["backward_velocity"] = MdpComponent.from_kernel(
+        compute_backward_velocity_rew,
+        meta=RewardMeta(weight=getattr(args, "backward_weight", 1.0)),
         target_speed=getattr(args, "backward_target_speed", 0.25),
         lateral_penalty_w=0.1,
     )

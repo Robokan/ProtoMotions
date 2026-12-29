@@ -97,30 +97,35 @@ def test_crop_centres_the_gaze_and_zoom_one_is_the_whole_frame():
     assert abs(float(xs.float().mean()) - 0.75 * 224) < 2
 
 
+def _eye_inputs(headless=False):
+    from protomotions.tests.support.task_inputs import make_task_inputs
+
+    return make_task_inputs(1, headless=headless)
+
+
+def _root_state(rot):
+    from protomotions.tests.support.task_inputs import make_robot_state
+
+    return make_robot_state(ROOT, rotations=rot[:, None])
+
+
 def test_viewer_outline_lands_on_the_window_edges():
     from types import SimpleNamespace
 
     from protomotions.envs.control.camera_eye import CameraEye, CameraEyeConfig
+    from protomotions.envs.control.chase_world import ChaseWorld
 
     rot = _quat((1, 0, 0), 15)  # a rolled dog: the outline must ride the pose
     goal = SimpleNamespace(
         config=SimpleNamespace(fov_deg=120.0, sight_aspect=16 / 9, sight_forward_m=LENS)
     )
-    env = SimpleNamespace(
-        num_envs=1,
-        device="cpu",
-        dt=0.02,
-        control_manager=SimpleNamespace(components={"masked_mimic": goal}),
-        simulator=SimpleNamespace(
-            show_markers=True,
-            get_root_state=lambda: SimpleNamespace(root_pos=ROOT, root_rot=rot),
-        ),
-    )
-    eye = CameraEye(CameraEyeConfig(), env)
+    inputs = _eye_inputs(headless=False)
+    ChaseWorld.of(inputs).register("goal", goal)
+    eye = CameraEye(CameraEyeConfig(), inputs)
     eye.center_u[:] = 0.3
     eye.center_v[:] = -0.2
     eye.zoom[:] = 2.5
-    dots = eye.get_markers_state()["eye_window"].translation[0]
+    dots = eye.get_markers_state(_root_state(rot))["eye_window"].translation[0]
     u, v, depth, _, _ = project_to_camera(
         dots, ROOT.expand(len(dots), 3), rot.expand(len(dots), 4), LENS, 120.0, 16 / 9
     )
@@ -134,26 +139,34 @@ def test_viewer_outline_lands_on_the_window_edges():
     assert torch.allclose(depth, torch.full_like(depth, 0.5), atol=1e-4)
 
 
+def test_eye_draws_nothing_without_a_marker_audience():
+    from protomotions.envs.control.camera_eye import CameraEye, CameraEyeConfig
+
+    eye = CameraEye(CameraEyeConfig(), _eye_inputs(headless=True))
+    assert eye.create_visualization_markers(True) == {}
+    assert eye.get_markers_state(_root_state(LEVEL)) == {}
+
+
 def test_lost_ball_zooms_out_one_level_at_a_time_around_the_same_spot():
     from types import SimpleNamespace
 
     from protomotions.envs.control.camera_eye import CameraEye, CameraEyeConfig
+    from protomotions.envs.control.chase_world import ChaseWorld
 
     # A ball well to the left: outside a window zoomed in on the right.
     ball = _image([LENS + 3.0, 2.0, 0.12])
     goal = SimpleNamespace(
         config=SimpleNamespace(ball_radius_m=0.12), _ball_image=lambda: ball
     )
-    env = SimpleNamespace(
-        num_envs=1, device="cpu", dt=0.02,
-        control_manager=SimpleNamespace(components={"masked_mimic": goal}),
-    )
-    eye = CameraEye(CameraEyeConfig(hz=50.0), env)  # an eye update every step
+    inputs = _eye_inputs()
+    ChaseWorld.of(inputs).register("goal", goal)
+    eye = CameraEye(CameraEyeConfig(hz=50.0), inputs)  # an eye update every step
     eye.center_u[:] = 0.5
     eye.zoom[:] = 4.0
     zooms, centres = [], []
+    state = _root_state(LEVEL)
     for _ in range(3):
-        eye.step()
+        eye.advance(state)
         zooms.append(round(float(eye.zoom), 3))
         centres.append(round(float(eye.center_u), 3))
     # Out a level, out to the whole frame -- where the ball IS in view, so
@@ -164,23 +177,28 @@ def test_lost_ball_zooms_out_one_level_at_a_time_around_the_same_spot():
     assert centres[2] < 0.0  # re-centred on the ball, off to the left
 
 
-def test_camera_marker_sits_on_the_lens_and_points_along_the_body():
-    from types import SimpleNamespace
+def test_eye_gaze_is_per_env_state_a_reset_puts_back():
+    from protomotions.envs.control.camera_eye import CameraEye, CameraEyeConfig
 
+    eye = CameraEye(CameraEyeConfig(), _eye_inputs())
+    eye.center_u[:] = 0.4
+    eye.zoom[:] = 3.0
+    eye.reset_rows(torch.tensor([0]), _root_state(LEVEL))
+    assert float(eye.center_u) == 0.0 and float(eye.zoom) == 1.0
+
+
+def test_camera_marker_sits_on_the_lens_and_points_along_the_body():
     from protomotions.envs.control.camera_marker import CameraMarker, CameraMarkerConfig
+    from protomotions.envs.control.chase_world import ChaseWorld
     from protomotions.robot_configs.go2 import go2_front_camera
 
     cam = go2_front_camera()
     for rot, forward in ((LEVEL, (1.0, 0.0, 0.0)), (_quat((0, 0, 1), 90), (0.0, 1.0, 0.0))):
-        env = SimpleNamespace(
-            num_envs=1, device="cpu",
-            simulator=SimpleNamespace(
-                config=SimpleNamespace(onboard_cameras={"front_camera": cam}),
-                show_markers=True,
-                get_root_state=lambda rot=rot: SimpleNamespace(root_pos=ROOT, root_rot=rot),
-            ),
-        )
-        state = CameraMarker(CameraMarkerConfig(), env).get_markers_state()
+        inputs = _eye_inputs(headless=False)
+        ChaseWorld.of(inputs).bind(onboard_cameras={"front_camera": cam})
+        marker = CameraMarker(CameraMarkerConfig(), inputs)
+        assert marker.create_visualization_markers(False)
+        state = marker.get_markers_state(_root_state(rot))
         lens = state["camera_lens"].translation[0, 0]
         axis = state["camera_axis"].translation[0]
         # Forward offset along the body's heading, height straight up.

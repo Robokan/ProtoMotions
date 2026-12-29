@@ -13,23 +13,25 @@ from protomotions.simulator.isaaclab.config import (
     IsaacLabPhysXParams,
     IsaacLabSimParams,
 )
-from protomotions.simulator.genesis.config import GenesisSimParams
-from protomotions.simulator.newton.config import NewtonSimParams
+from protomotions.simulator.mujoco.config import MujocoSimParams
 from protomotions.components.pose_lib import ControlInfo
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from dataclasses import dataclass, field
 
 
 @dataclass
 class Soma23RobotConfig(RobotConfig):
     """
-    23-body humanoid derived from SOMASkeleton30 by dropping 7 leaf end-effector
-    bodies that have no actuators:
+    23-body humanoid derived from SOMASkeleton30.
+
+    Drops seven unactuated leaf end-effectors::
+
         Jaw, LeftEye, RightEye,
         LeftHandThumbEnd, LeftHandMiddleEnd,
         RightHandThumbEnd, RightHandMiddleEnd
 
-    Remaining 23 bodies (22 joints × 3-DOF hinge = 66 DOFs):
+    Remaining 23 bodies (22 joints × 3-DOF hinge = 66 DOFs)::
+
         Hips (root), Spine1, Spine2, Chest,
         Neck1, Neck2, Head,
         RightShoulder, RightArm, RightForeArm, RightHand,
@@ -39,6 +41,8 @@ class Soma23RobotConfig(RobotConfig):
 
     See mjcf/soma23_humanoid.xml for definition.
     """
+
+    semantic_forward_axis_xy: Tuple[float, float] = (0.0, -1.0)
 
     common_naming_to_robot_body_names: Dict[str, List[str]] = field(
         default_factory=lambda: {
@@ -67,8 +71,6 @@ class Soma23RobotConfig(RobotConfig):
     asset: RobotAssetConfig = field(
         default_factory=lambda: RobotAssetConfig(
             asset_file_name="mjcf/soma23_humanoid.xml",
-            usd_asset_file_name="usd/soma23_humanoid_flat/soma23_humanoid_flat.usda",
-            usd_bodies_root_prim_path="/World/envs/env_.*/Robot/Hips/",
             max_linear_velocity=1000.0,
             max_angular_velocity=1000.0,
             angular_damping=0.0,
@@ -93,30 +95,24 @@ class Soma23RobotConfig(RobotConfig):
         )
     )
 
+    control_hz: int = 30
+    # Each passed block replaces (not merges with) the humanoid template for its
+    # backend, so fields it omits are class defaults, not the humanoid tuning;
+    # newton falls back to the humanoid default (120 fps). implicitfast treats
+    # the PD damping implicitly (Euler only does that for joint damping), which
+    # keeps stiff gains on light links stable.
     simulation_params: SimulatorParams = field(
-        default_factory=lambda: SimulatorParams(
-            isaacgym=IsaacGymSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
+        default_factory=lambda: SimulatorParams.humanoid(
+            30,
+            isaacgym=IsaacGymSimParams(fps=60),
             isaaclab=IsaacLabSimParams(
                 fps=120,
-                decimation=4,
                 physx=IsaacLabPhysXParams(
                     num_position_iterations=4,
                     num_velocity_iterations=4,
                     max_depenetration_velocity=1,
                 ),
             ),
-            genesis=GenesisSimParams(
-                fps=60,
-                decimation=2,
-                substeps=2,
-            ),
-            newton=NewtonSimParams(
-                fps=120,
-                decimation=4,
-            ),
+            mujoco=MujocoSimParams(fps=960, integrator="implicitfast"),
         )
     )

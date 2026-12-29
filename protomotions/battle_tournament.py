@@ -5,13 +5,16 @@
 
 Round-robin evaluation, single-pairing regression gates, and exhibition
 matches over slim league adapter checkpoints. Construction mirrors
-``inference_agent.py``: configs come frozen from the league run's
-``resolved_configs_inference.pt`` (kept beside the checkpoint).
+``launch/inference.py``: the league run's ``resolved_configs.json`` bundle is
+loaded and its inference view derived (framework inference defaults, then
+the recipe's ``apply_inference_overrides`` from the ``experiment_config.py``
+saved beside it). ``--resolved-configs`` takes the run directory or the
+bundle file.
 
 Round-robin ladder over a league directory::
 
     python protomotions/battle_tournament.py \\
-        --resolved-configs results/soma_battle_league/resolved_configs_inference.pt \\
+        --resolved-configs results/soma_battle_league \\
         --adapters results/soma_battle_league/league/ \\
         --matches-per-pairing 32 --num-envs 128 --headless \\
         --output tournament_report.json
@@ -31,7 +34,6 @@ Exhibition (two checkpoints, one arena, viewer on)::
 
 import argparse
 import logging
-import sys
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -43,7 +45,8 @@ def create_parser():
     parser.add_argument(
         "--resolved-configs",
         required=True,
-        help="Path to the league run's resolved_configs_inference.pt",
+        help="The league run directory (or its resolved_configs.json "
+        "bundle); the inference view is derived from it",
     )
     parser.add_argument(
         "--adapters",
@@ -183,7 +186,6 @@ from protomotions.utils.simulator_imports import import_simulator_before_torch  
 
 AppLauncher = import_simulator_before_torch(args.simulator)
 
-import torch  # noqa: E402
 from lightning.fabric import Fabric  # noqa: E402
 
 from protomotions.utils.fabric_config import FabricConfig  # noqa: E402
@@ -201,12 +203,12 @@ def resolve_adapter_list(spec: str):
 
 
 def main():
-    resolved_path = Path(args.resolved_configs)
-    assert resolved_path.exists(), f"Missing resolved configs: {resolved_path}"
-    resolved = torch.load(resolved_path, map_location="cpu", weights_only=False)
+    from protomotions.agents.league.tournament import load_battle_inference_view
 
-    robot_config = resolved["robot"]
-    simulator_config = resolved["simulator"]
+    resolved, run_dir = load_battle_inference_view(args.resolved_configs, args)
+
+    robot_config = resolved.robot
+    simulator_config = resolved.simulator
 
     if args.opponent_asset:
         # Opponent half spawns from a recolored USD variant; keep each USD's
@@ -228,11 +230,7 @@ def main():
             ]
         else:
             args.overlay_character = ["none"]
-    terrain_config = resolved.get("terrain")
-    scene_lib_config = resolved["scene_lib"]
-    motion_lib_config = resolved["motion_lib"]
-    env_config = resolved["env"]
-    agent_config = resolved["agent"]
+    agent_config = resolved.agent
 
     headless = args.headless
     wants_viewer = (
@@ -259,21 +257,9 @@ def main():
     if args.num_envs is not None:
         if args.num_envs % 2 != 0:
             raise ValueError("--num-envs must be even (2 envs per match)")
-        old_envs = simulator_config.num_envs
+        # Cross-morphology PD tables are side-pair [2, D] (or a legacy
+        # per-env block layout): BattleEnv sizes them to this env count.
         simulator_config.num_envs = args.num_envs
-        # Cross-morphology runs frozen before the side-pair [2, D] action
-        # config carried per-env [2N, D] PD tensors — resample rows
-        # [0, N] into the num_envs-independent side-pair form.
-        action_cfg = getattr(env_config, "action_config", None)
-        if isinstance(action_cfg, dict):
-            for key, value in list(action_cfg.items()):
-                if (
-                    torch.is_tensor(value)
-                    and value.dim() == 2
-                    and value.shape[0] == old_envs
-                    and old_envs > 2
-                ):
-                    action_cfg[key] = value[[0, old_envs // 2]].clone()
 
     # Evaluation never trains: neutralize league growth machinery
     if hasattr(agent_config, "league"):
@@ -303,37 +289,10 @@ def main():
         app_launcher = AppLauncher(launch_flags)
         simulator_extra_params["simulation_app"] = app_launcher.app
 
-    from protomotions.simulator.base_simulator.utils import (
-        convert_friction_for_simulator,
-    )
+    from protomotions.utils.component_builder import build_env_from_configs
 
-    terrain_config, simulator_config = convert_friction_for_simulator(
-        terrain_config, simulator_config
-    )
-
-    from protomotions.utils.component_builder import build_all_components
-
-    components = build_all_components(
-        terrain_config=terrain_config,
-        scene_lib_config=scene_lib_config,
-        motion_lib_config=motion_lib_config,
-        simulator_config=simulator_config,
-        robot_config=robot_config,
-        device=fabric.device,
-        save_dir=getattr(env_config, "save_dir", None),
-        **simulator_extra_params,
-    )
-
-    EnvClass = get_class(env_config._target_)
-    env = EnvClass(
-        config=env_config,
-        robot_config=robot_config,
-        device=fabric.device,
-        terrain=components["terrain"],
-        scene_lib=components["scene_lib"],
-        motion_lib=components["motion_lib"],
-        simulator=components["simulator"],
-    )
+    env = build_env_from_configs(resolved, fabric.device, **simulator_extra_params)
+    simulator_config = resolved.simulator  # the friction-converted form
 
     if args.overlay_character and args.overlay_character[0].lower() != "none":
         from protomotions.simulator.isaaclab.overlay_setup import (
@@ -351,7 +310,7 @@ def main():
         config=agent_config,
         env=env,
         fabric=fabric,
-        root_dir=resolved_path.parent,
+        root_dir=run_dir,
     )
     agent.setup()
 
