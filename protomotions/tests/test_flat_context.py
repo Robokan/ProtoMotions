@@ -408,6 +408,21 @@ def test_bound_motion_file_name_the_data_lacks_says_so_at_build():
     ) in message
 
 
+def test_unlabeled_contact_rewards_can_be_skipped_on_request():
+    from protomotions.envs.base_env.build import (
+        REFERENCE_CONTACTS,
+        drop_unlabeled_contact_rewards,
+    )
+
+    rewards = {
+        "match": _reward(compute_contact_match_rew),
+        "gt": _reward(compute_gt_rew),
+    }
+    assert list(drop_unlabeled_contact_rewards(rewards, {})) == ["gt"]
+    labeled = {REFERENCE_CONTACTS: torch.zeros(1, 2)}
+    assert list(drop_unlabeled_contact_rewards(rewards, labeled)) == ["match", "gt"]
+
+
 def test_bound_control_switch_that_is_off_names_the_switch():
     with pytest.raises(ValueError) as error:
         _mimic_env(

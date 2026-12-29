@@ -159,6 +159,17 @@ class EnvConfig:
         },
     )
 
+    skip_unlabeled_contact_rewards: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Drop (with a warning) the rewards that read the reference's "
+                "foot-contact labels when the motion file carries none, e.g. "
+                "keyframed quadruped clips. False refuses such a build."
+            )
+        },
+    )
+
     random_getup_prob: float = field(
         default=0.0,
         metadata={"help": "DEPRECATED, prefer fall_init_prob. Fraction of resets that spawn robot in random orientation+joints for get-up training. 0 = disabled. Teleports to a SAMPLED pose (random quaternion, random joint angles within limits), which is generally not a pose the robot could actually be lying in -- limbs interpenetrate and the pose is not settled against the floor."}

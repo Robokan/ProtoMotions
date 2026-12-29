@@ -549,6 +549,31 @@ def declare_owners(env: "BaseEnv") -> None:
     )
 
 
+REFERENCE_CONTACTS = "mimic.ref_state.rigid_body_contacts"
+
+
+def drop_unlabeled_contact_rewards(rewards, context) -> Dict:
+    """``rewards`` without the entries that read the reference's contact labels
+    when ``context`` publishes none (``EnvConfig.skip_unlabeled_contact_rewards``):
+    there is nothing to match, so they would score zero everywhere."""
+    if REFERENCE_CONTACTS in context:
+        return rewards
+    dropped = [
+        name
+        for name, component in rewards.items()
+        if any(
+            path.path == REFERENCE_CONTACTS
+            for path in component.dynamic_vars.values()
+        )
+    ]
+    if dropped:
+        print(
+            f"WARNING: the motion file has no contact labels; skipping rewards {dropped}",
+            flush=True,
+        )
+    return {name: c for name, c in rewards.items() if name not in dropped}
+
+
 def validate_bindings(env: "BaseEnv") -> None:
     """The build-time check that the published and the declared names agree,
     and that every binding reads a published name. Reads the cached all-env
@@ -600,6 +625,10 @@ def validate_bindings(env: "BaseEnv") -> None:
     # The managers' tables, not the config's: ``bind_managers`` resolved the
     # body selections into these copies (the config keeps its names), and the
     # component manager refuses an unresolved selection.
+    if getattr(env.config, "skip_unlabeled_contact_rewards", False):
+        env._rewards.components = drop_unlabeled_contact_rewards(
+            env._rewards.components, context
+        )
     tables = {
         "observation": env._observations.components,
         "reward": env._rewards.components,

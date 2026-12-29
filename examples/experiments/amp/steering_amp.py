@@ -26,19 +26,13 @@ itself instead of a latent-emitting HLC.
 """
 
 import argparse
-import importlib.util
-from pathlib import Path
 
 from protomotions.robot_configs.base import RobotConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 # Delegate everything not steering-specific to the plain AMP experiment
 # (the proven fair-test recipe), mlp_template_tuned-style.
-_spec = importlib.util.spec_from_file_location(
-    "_amp_base", str(Path(__file__).parent / "mlp.py")
-)
-_base = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_base)
+from examples.experiments.amp import mlp as _base  # noqa: E402
 
 terrain_config = _base.terrain_config
 scene_lib_config = _base.scene_lib_config

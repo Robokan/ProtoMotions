@@ -192,6 +192,22 @@ ProtoMotions so its workspace packages and simulator dependencies are present.
    IsaacLab/IsaacSim may prompt for NVIDIA EULA acceptance on first use. Accept
    it interactively before running unattended headless jobs.
 
+**Isaac Sim 6.2 / IsaacLab 3.0.0 (Linux arm64, e.g. NVIDIA GB10).** This newer
+stack also runs ProtoMotions, with PhysX or ``--physics newton``: install
+IsaacLab ``v3.0.0`` (package version 28.0.0) in step 1 instead. On arm64,
+preload the system OpenMP library, and make sure the stable Hydra is installed
+(IsaacLab may resolve a 1.4 release candidate that needs a newer OmegaConf):
+
+.. code-block:: bash
+
+   uv pip install "hydra-core==1.3.2"
+   export LD_PRELOAD=/lib/aarch64-linux-gnu/libgomp.so.1
+
+The standalone ``--simulator newton`` backend does not work in that environment,
+which carries Newton 1.6; keep a separate Newton 1.0 environment for it. The
+first launch with cameras compiles ray tracing shaders and can sit silent for
+minutes.
+
 Newton
 ~~~~~~~~~~~~~
 

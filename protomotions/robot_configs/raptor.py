@@ -11,7 +11,7 @@ See RAPTOR_TIGER_PLAN.md.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from protomotions.simulator.isaacgym.config import IsaacGymSimParams
 from protomotions.simulator.isaaclab.config import IsaacLabSimParams
@@ -155,7 +155,7 @@ class RaptorRobotConfig(RobotConfig):
     )
 
     default_root_height: float = 0.51
-    contact_bodies: List[str] = None
+    contact_bodies: Optional[List[str]] = None
 
     control: ControlConfig = field(
         default_factory=lambda: ControlConfig(

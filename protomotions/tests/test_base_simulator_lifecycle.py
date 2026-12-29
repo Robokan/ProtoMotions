@@ -528,6 +528,7 @@ def test_isaaclab_flush_contact_cache_simulates_one_substep_out_of_contact():
             step=lambda render: events.append(("step", render)),
             get_physics_dt=lambda: 0.005,
         ),
+        _invalidate_state_cache=lambda: events.append(("invalidate",)),
     )
 
     isaaclab_simulator.IsaacLabSimulator.flush_contact_cache(fake)
@@ -539,6 +540,7 @@ def test_isaaclab_flush_contact_cache_simulates_one_substep_out_of_contact():
         ("write_data_to_sim",),
         ("step", False),
         ("update", 0.005),
+        ("invalidate",),
     ]
 
 

@@ -44,7 +44,6 @@ names), they are simply unused while a script is doing the driving.
 """
 
 import argparse
-import os
 
 from protomotions.robot_configs.base import RobotConfig
 from protomotions.envs.base_env.config import EnvConfig
@@ -177,13 +176,11 @@ def _goal_config(args, **kwargs):
 
 def _steering():
     """The velocity-command harness this task steers through."""
-    import importlib.util
+    # A package import, not a path beside this file: a run directory holds only
+    # this recipe's copy (experiment_config.py), without its siblings.
+    from examples.experiments.masked_mimic import steering
 
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "steering.py")
-    spec = importlib.util.spec_from_file_location("masked_mimic_steering", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return steering
 
 
 def additional_experiment_arguments(parser: argparse.ArgumentParser):

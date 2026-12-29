@@ -74,6 +74,7 @@ _FORK_FIELDS_OMITTED_AT_DEFAULT = {
         "random_getup_prob",
         "recovery_episode_prob",
         "recovery_steps",
+        "skip_unlabeled_contact_rewards",
     },
     "protomotions.robot_configs.base.RobotConfig": {"action_scaling_limits"},
     "protomotions.robot_configs.base.ControlConfig": {"hinge_triplet_rotvec_adapter"},

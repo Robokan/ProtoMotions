@@ -32,7 +32,22 @@ _CONVERSION_CACHE: Dict[Tuple[Any, ...], str] = {}
 
 ConverterFactory = Callable[..., str]
 # "-textures": fork suffix; conversions also run sanitize + texture binding.
-_MJCF_CONVERTER_CACHE_VERSION = "isaaclab3-d6-marker-inertia-v3-textures"
+
+
+def _isaacsim_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("isaacsim")
+    except PackageNotFoundError:
+        return "none"
+
+
+# The importer's output changes between Isaac Sim releases, so environments with
+# different releases must not share a converted USD.
+_MJCF_CONVERTER_CACHE_VERSION = (
+    f"isaaclab3-d6-marker-inertia-v4-textures-sim{_isaacsim_version()}"
+)
 
 
 def _absolute_path(path: Union[os.PathLike, str]) -> str:
@@ -364,11 +379,82 @@ def convert_mjcf_to_usd(
         usd_path = _absolute_path(converter_factory(**factory_kwargs))
         if Path(usd_path).is_file():
             sanitize_converted_mjcf_usd(usd_path)
+            restore_physx_joint_dynamics(usd_path)
             bind_mjcf_diffuse_textures(usd_path, cfg_kwargs["asset_path"])
         cache_store[key] = usd_path
         if Path(usd_path).is_file():
             _publish_completed_conversion(marker_path, usd_path)
         return usd_path
+
+
+def restore_physx_joint_dynamics(usd_path: str) -> int:
+    """Give the PhysX joints the MJCF's armature and friction loss again.
+
+    Isaac Sim 6.0's importer wrote ``physxJoint:armature`` / ``jointFriction``
+    into the ``physx`` variant. 6.2's writes only the engine-neutral
+    ``newton:armature`` / ``newton:friction``, which PhysX ignores, so a robot
+    that leaves armature to the asset would simulate with none. Copies the
+    neutral values onto joints that lack the PhysX ones; returns how many
+    joints were filled (0 for a 6.0 conversion).
+    """
+    from pxr import Sdf, Tf, Usd, UsdPhysics
+
+    try:
+        stage = Usd.Stage.Open(usd_path)
+    except Tf.ErrorException:
+        return 0  # not a USD layer; sanitize_converted_mjcf_usd reported it
+    root = stage.GetDefaultPrim() if stage else None
+    if not root:
+        return 0
+    physics = root.GetVariantSets().GetVariantSet("Physics")
+    if "physx" in physics.GetVariantNames():
+        # Selected in the session layer only: the file keeps its own default.
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            physics.SetVariantSelection("physx")
+    filled = 0
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdPhysics.Joint):
+            continue
+        values = {}
+        for neutral, physx in (
+            ("newton:armature", "physxJoint:armature"),
+            ("newton:friction", "physxJoint:jointFriction"),
+        ):
+            source, target = prim.GetAttribute(neutral), prim.GetAttribute(physx)
+            if source and source.Get() is not None and not (
+                target and target.HasAuthoredValue()
+            ):
+                values[physx] = source.Get()
+        if not values:
+            continue
+        if "PhysxJointAPI" not in prim.GetAppliedSchemas():
+            prim.AddAppliedSchema("PhysxJointAPI")
+        for name, value in values.items():
+            prim.CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+        filled += 1
+    if filled:
+        stage.GetRootLayer().Save()
+    return filled
+
+
+def physx_variants(usd_path: str) -> Optional[Dict[str, str]]:
+    """The spawn ``variants`` that make ``usd_path`` a PhysX asset.
+
+    A converted MJCF carries one joint layout per physics engine in its
+    ``Physics`` variant set. Only ``physx`` folds a body's x/y/z hinges into the
+    single D6 joint PhysX needs; Isaac Sim 6.2 leaves the engine-neutral
+    ``physics`` variant selected, on which PhysX keeps one hinge per body and
+    silently loses the other DOFs. None for a USD without that variant
+    (prebuilt, flat USDs).
+    """
+    from pxr import Usd
+
+    stage = Usd.Stage.Open(usd_path)
+    root = stage.GetDefaultPrim() if stage else None
+    if not root:
+        return None
+    names = root.GetVariantSets().GetVariantSet("Physics").GetVariantNames()
+    return {"Physics": "physx"} if "physx" in names else None
 
 
 def sanitize_converted_mjcf_usd(usd_path: str) -> None:

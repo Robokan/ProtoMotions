@@ -16,20 +16,17 @@ targets the chase synthesises.
 """
 
 import argparse
-import os
 
 from protomotions.robot_configs.base import RobotConfig
 from protomotions.envs.base_env.config import EnvConfig
 
 
 def _transformer():
-    import importlib.util
+    # A package import, not a path beside this file: a run directory holds only
+    # this recipe's copy (experiment_config.py), without its siblings.
+    from examples.experiments.masked_mimic import transformer
 
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transformer.py")
-    spec = importlib.util.spec_from_file_location("masked_mimic_transformer", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return transformer
 
 
 def additional_experiment_arguments(parser: argparse.ArgumentParser):

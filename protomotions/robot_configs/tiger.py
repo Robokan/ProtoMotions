@@ -27,7 +27,7 @@ DAMPING / ARMATURE
 """
 
 from dataclasses import dataclass, field, replace as _replace
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from protomotions.components.pose_lib import ControlInfo
 from protomotions.simulator.isaacgym.config import IsaacGymSimParams
@@ -194,7 +194,7 @@ class TigerRobotConfig(RobotConfig):
 
     # Was 1.0558 on the 323 kg body; * SCALE for the 260 kg shrink.
     default_root_height: float = 0.9817
-    contact_bodies: List[str] = None
+    contact_bodies: Optional[List[str]] = None
 
     control: ControlConfig = field(
         default_factory=lambda: ControlConfig(

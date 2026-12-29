@@ -64,6 +64,8 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
     )
     return EnvConfig(
         ref_contact_smooth_window=7,
+        # Keyframed clips carry no foot-contact labels.
+        skip_unlabeled_contact_rewards=True,
         max_episode_length=1000,
         reset_grace_period=5,
         ref_respawn_offset=0.0,

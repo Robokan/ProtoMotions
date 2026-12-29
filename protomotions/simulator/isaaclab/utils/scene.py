@@ -18,7 +18,10 @@ from protomotions.simulator.isaaclab.utils.actuator_groups import (
     build_isaaclab_joint_name_map,
     resolve_actuator_specs_for_control_type,
 )
-from protomotions.simulator.isaaclab.utils.mjcf_to_usd import convert_robot_mjcf_to_usd
+from protomotions.simulator.isaaclab.utils.mjcf_to_usd import (
+    convert_robot_mjcf_to_usd,
+    physx_variants,
+)
 from protomotions.simulator.isaaclab.utils.usd_body_paths import (
     resolve_robot_prim_paths,
 )
@@ -302,6 +305,7 @@ class SceneCfg(InteractiveSceneCfg):
         def _robot_usd_cfg(usd_path, visual_material):
             return sim_utils.UsdFileCfg(
                 usd_path=usd_path,
+                variants=None if newton_backend else physx_variants(usd_path),
                 activate_contact_sensors=activate_contact_sensors,
                 rigid_props=sim_utils.RigidBodyPropertiesCfg(
                     disable_gravity=robot_config.asset.disable_gravity,

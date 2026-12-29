@@ -28,7 +28,7 @@ time sqrt(s)) to produce data/motions/utahraptor.
 """
 
 from dataclasses import dataclass, field, replace as _replace
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from protomotions.components.pose_lib import ControlInfo
 from protomotions.simulator.isaacgym.config import IsaacGymSimParams
@@ -156,7 +156,7 @@ class UtahraptorRobotConfig(RobotConfig):
     )
 
     default_root_height: float = 0.51 * SCALE      # ~0.951 m
-    contact_bodies: List[str] = None
+    contact_bodies: Optional[List[str]] = None
 
     control: ControlConfig = field(
         default_factory=lambda: ControlConfig(

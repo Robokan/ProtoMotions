@@ -150,8 +150,11 @@ class MultiRobotSceneCfg(SceneCfg):
             usd_path, contact_names
         )
         activate_contact_sensors = bool(contact_names)
+        from protomotions.simulator.isaaclab.utils.mjcf_to_usd import physx_variants
+
         spawn = sim_utils.UsdFileCfg(
             usd_path=usd_path,
+            variants=physx_variants(usd_path),
             activate_contact_sensors=activate_contact_sensors,
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
                 disable_gravity=opp.asset.disable_gravity,
@@ -194,8 +197,6 @@ class MultiRobotSceneCfg(SceneCfg):
             ),
             actuators=actuators,
         )
-        # Robot B's body prims (USD-relative), for its contact view.
-        self.robot_b_body_prim_paths = dict(body_prim_paths)
 
         if activate_contact_sensors and newton_backend:
             # Newton: no PhysX many-to-many view; one unfiltered per-body net
@@ -284,6 +285,9 @@ class MultiRobotIsaacLabSimulator(IsaacLabSimulator):
             )
         self.opp_robot_config = opp_config
         super().__init__(config=config, robot_config=robot_config, **kwargs)
+        # Before the env reads the padded widths; the base class builds the
+        # simulation later (_initialize_with_markers -> _create_simulation).
+        self._init_active_morphology()
 
         if self._pad_actions != self._na_a:
             # Action buffers were allocated at side A's width; the padded
@@ -308,6 +312,20 @@ class MultiRobotIsaacLabSimulator(IsaacLabSimulator):
                 "pd_target_max_accel with padded multi-robot actions clamps the "
                 "padded columns too (harmless: they are never applied)"
             )
+
+    def _robot_b_body_prim_paths(self) -> Dict[str, str]:
+        """Robot B's contact bodies as USD-relative prim paths. Looked up here,
+        not kept on the scene cfg: InteractiveScene takes every attribute of
+        that cfg for an asset."""
+        from protomotions.simulator.isaaclab.utils.usd_body_paths import (
+            resolve_robot_prim_paths,
+        )
+
+        _, paths = resolve_robot_prim_paths(
+            self._scene.cfg.robot_b.spawn.usd_path,
+            _contact_body_names(self.opp_robot_config),
+        )
+        return dict(paths)
 
     def _refresh_active_rows(self) -> None:
         self._rows_a = (~self._active_b).nonzero(as_tuple=False).flatten()
@@ -394,9 +412,6 @@ class MultiRobotIsaacLabSimulator(IsaacLabSimulator):
         self._refresh_active_rows()
 
     def _create_simulation(self) -> None:
-        # Runs inside Simulator.__init__: the morphology mask must exist
-        # before the twins are parked below.
-        self._init_active_morphology()
         super()._create_simulation()
         self._robot_b = self._scene["robot_b"]
         self._contact_names_b = _contact_body_names(self.opp_robot_config)
@@ -412,7 +427,7 @@ class MultiRobotIsaacLabSimulator(IsaacLabSimulator):
                 self._contact_view_b = _physx_net_contact_view(
                     self,
                     "Robot_B",
-                    self._scene.cfg.robot_b_body_prim_paths,
+                    self._robot_b_body_prim_paths(),
                     self._contact_names_b,
                 )
         self._park_inactive_twins()
