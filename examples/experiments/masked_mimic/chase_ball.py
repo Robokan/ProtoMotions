@@ -112,6 +112,8 @@ _DEFAULTS = {
     "pose_reach": 1.5,
     "vla_prompt": None,
     "vla_answer_every": 3,
+    "vla_sync": False,
+    "vla_blend_steps": 0,
     # "warehouse": every dog in its own Replicator-randomized warehouse
     # (SimulatorConfig.rooms). "open": the shared open ground.
     "scene": "warehouse",
@@ -166,6 +168,8 @@ def _goal_config(args, **kwargs):
         prompt=_arg(args, "vla_prompt"),
         answer_every=_arg(args, "vla_answer_every"),
         vla_hz_rate=_arg(args, "record_fps"),
+        async_inference=not _arg(args, "vla_sync"),
+        blend_steps=_arg(args, "vla_blend_steps"),
         **kwargs,
     )
 
@@ -352,6 +356,15 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser):
         "--vla-prompt", type=str, default=_DEFAULTS["vla_prompt"],
         help="Ask this on every throw, e.g. 'is there a green ball?' or "
              "'get the ball'. Default: the recorder's mix of requests.")
+    parser.add_argument(
+        "--vla-sync", action="store_true", default=_DEFAULTS["vla_sync"],
+        help="Wait for every VLA reply instead of executing the chunk in hand "
+             "while the next is computed. Reproducible for headless grading; "
+             "stalls a viewer at every request.")
+    parser.add_argument(
+        "--vla-blend-steps", type=int, default=_DEFAULTS["vla_blend_steps"],
+        help="Cross-fade this many frames of each new VLA chunk from the old one "
+             "(RTC-style). 0 (default): switch at the frame due now.")
     parser.add_argument(
         "--vla-answer-every", type=int, default=_DEFAULTS["vla_answer_every"],
         help="Generate the VLA's answer text every Nth call (actions every call).")

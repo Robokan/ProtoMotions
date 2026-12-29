@@ -17,11 +17,23 @@ gaze:
     seconds    lead time              -> the targets' deadline, counting down
     gaze       u, v, zoom             -> CameraEye.set_external
 
-Between replies the world targets stand still and the deadline counts down,
-as the demonstrator's do. What goes over is only what the robot would have:
-the 224x224 crop, the request and how long ago it was made, the VLA's OWN
-previous answer and heading, how far the body has turned since the throw (gyro), which side the weight is on
-(foot loads), and where the eye is pointed. Nothing privileged.
+Real-time chunking. The model answers with the next second of actions (a
+chunk, one per frame at the recording rate), and the sim NEVER WAITS for it:
+a request goes out, the sim keeps stepping on the chunk in hand, and the
+reply is picked up whenever it lands. Each chunk is indexed by the sim time
+of the frame it was asked about, so the steps that went by while the model
+thought are skipped. Optionally a new chunk's first steps are cross-faded
+from the old one (RTC's soft mask, blend_steps), off by default: these are
+MaskedMimic targets, not motor commands, and the prior already moves
+smoothly from one target to the next. (True RTC also inpaints the new chunk
+to agree with the frozen prefix; that needs a sampled -- flow or diffusion --
+head, and this one is a single regression pass.) Within a frame the world
+targets stand still and the deadline counts down, as the demonstrator's do.
+
+What goes over is only what the robot would have: the 224x224 crop, the
+request and how long ago it was made, the VLA's OWN previous answer and
+heading, how far the body has turned since the throw (gyro), which side the
+weight is on (foot loads), and where the eye is pointed. Nothing privileged.
 """
 
 from __future__ import annotations
@@ -90,6 +102,52 @@ def targets_to_world(act: Tensor, root_pos: Tensor, root_rot: Tensor, terrain):
     rot = torch.where(bits[..., 1:2] & torch.isfinite(rot).all(-1, keepdim=True), rot, ident)
     return pos, rot, bits, act[:, 11 * b]
 
+
+def blend_chunks(old: Optional[Tensor], old_t0: float, new: Tensor, new_t0: float,
+                 now: float, frame_dt: float, blend_steps: int,
+                 old_valid: Optional[Tensor] = None) -> Tensor:
+    """A new chunk [N, H, D] (frame j due at new_t0 + j * frame_dt), its first
+    frames from now on cross-faded from the old chunk at the same moments.
+
+    The old chunk is what the robot is already doing; jumping straight to
+    the new one would jerk at every seam. RTC's soft mask: the frame due now
+    is all old, the next blend_steps fade linearly to all new, and moments
+    the old chunk does not cover are the new one's alone. old_valid [N] says
+    which envs' old chunk still applies (not after a new request was made).
+    """
+    if old is None or blend_steps <= 0:
+        return new
+    n, h, _ = new.shape
+    now_j = (now - new_t0) / frame_dt
+    shift = (new_t0 - old_t0) / frame_dt
+    out = new.clone()
+    for j in range(h):
+        oi = int(round(j + shift))
+        if j < math.floor(now_j + 1e-6) or not 0 <= oi < old.shape[1]:
+            continue
+        w = max(0.0, 1.0 - (j - math.floor(now_j + 1e-6)) / float(blend_steps))
+        if w <= 0.0:
+            break
+        wv = torch.full((n, 1), w, device=new.device)
+        if old_valid is not None:
+            wv = wv * old_valid.float().unsqueeze(-1)
+        out[:, j] = wv * old[:, oi] + (1.0 - wv) * new[:, j]
+    return out
+
+
+def hold_action(names: List[str], robot_config, chunk: int) -> Tensor:
+    """"Stand where you are, facing the way you face": [chunk, D]."""
+    act = torch.zeros(len(names))
+    act[names.index("base_link_z")] = float(getattr(robot_config, "default_root_height", 0.34))
+    act[names.index("base_link_fwd_x")] = 1.0
+    act[names.index("base_link_up_z")] = 1.0
+    act[names.index("base_link_on")] = 1.0
+    act[names.index("base_link_rot_on")] = 1.0
+    act[names.index("seconds")] = 0.5
+    if "gaze_zoom" in names:
+        act[names.index("gaze_zoom")] = 1.0
+    return act.unsqueeze(0).expand(chunk, -1).clone()
+
 @dataclass
 class VlaGoalControlConfig(MaskedMimicGoalControlConfig):
     """The chase, driven by a VLA server instead of the demonstrator."""
@@ -106,6 +164,16 @@ class VlaGoalControlConfig(MaskedMimicGoalControlConfig):
     answer_every: int = 3
     camera: str = "front_camera"
     report_every: int = 250
+    # Never block the sim on the model (real-time chunking). False: wait for
+    # every reply, as a headless evaluation can afford to.
+    async_inference: bool = True
+    # How many frames of a new chunk are cross-faded from the old one. Off:
+    # the actions are MaskedMimic TARGETS, not motor commands, and the prior
+    # already moves smoothly between targets (a single-step model replacing
+    # its target every frame drove smoothly); averaging two chunks that
+    # disagree -- a search turning left vs right -- gives a target neither
+    # meant.
+    blend_steps: int = 0
 
 
 class VlaGoalControl(MaskedMimicGoalControl):
@@ -128,11 +196,21 @@ class VlaGoalControl(MaskedMimicGoalControl):
         self._vla_prev_heading = torch.zeros(n, device=dev)
         self._vla_skip = False
         self._vla_throw = torch.full((n,), -1, dtype=torch.long, device=dev)
-        self._vla_every = max(int(round(1.0 / (config.vla_hz_rate * env.dt))), 1)
         self._vla_ticks = 0
         self._vla_calls = 0
         self._vla_started = False
         self._conn = None
+        # The chunk being executed [N, H, D], the sim time of the frame it was
+        # asked about, which frame of it is applied, and the request in flight.
+        self._chunk: Optional[Tensor] = None
+        self._chunk_t0 = 0.0
+        self._chunk_throw = torch.full((n,), -1, dtype=torch.long, device=dev)
+        self._applied = -1
+        self._pending = None  # (sim time, throw ids, wall time, wanted an answer)
+        self._last_send = -1e9
+        self._frame_dt = 1.0 / config.vla_hz_rate
+        self._lag_frames: List[int] = []
+        self._step_ms: List[float] = []
         self._agree = self._judged = 0
         self._act_ms: List[float] = []
         self._ans_ms: List[float] = []
@@ -240,6 +318,7 @@ class VlaGoalControl(MaskedMimicGoalControl):
         return [prompt for prompt, _ in texts]
 
     def step(self) -> None:
+        t_wall = time.time()
         if not self._vla_started:
             self._start()
         source = self._ball_source()
@@ -263,16 +342,22 @@ class VlaGoalControl(MaskedMimicGoalControl):
         # and heading. The recorder writes these as the INPUTS of a DAgger row.
         self._vla_inputs_now = (list(self._vla_prev), self._vla_prev_heading.clone())
 
+        now = float(self._now()[0])
+        self._receive(now, block=not self.config.async_inference)
         if self._vla_skip:
             self._vla_skip = False
-        else:
-            if self._vla_ticks % self._vla_every == 0:
-                self._ask()
-            self._vla_ticks += 1
+        elif self._pending is None and now - self._last_send >= self._frame_dt - 1e-6:
+            self._send(now)
+            if not self.config.async_inference:
+                self._receive(now, block=True)
+        self._execute(now)
+        self._vla_ticks += 1
         super().step()
         self._score()
+        self._step_ms.append((time.time() - t_wall) * 1000.0)
 
-    def _ask(self) -> None:
+    def _send(self, now: float) -> None:
+        """Ask about the frame in hand; the reply is collected by _receive."""
         eye = (
             self.env.control_manager.components[self.config.eye_component]
             if self.config.eye_component else None
@@ -303,26 +388,68 @@ class VlaGoalControl(MaskedMimicGoalControl):
                 for e in range(self.env.num_envs)
             ],
         }
-        t0 = time.time()
         self._conn.send(request)
+        self._pending = (now, self._vla_throw.clone(), time.time(), want_answer, prompts)
+        self._last_send = now
+        self._vla_calls += 1
+
+    def _receive(self, now: float, block: bool) -> None:
+        """Take the reply if it is in (or wait for it), and blend its chunk in."""
+        if self._pending is None or (not block and not self._conn.poll(0)):
+            return
         reply = self._conn.recv()
-        self._rtt_ms.append((time.time() - t0) * 1000.0)
+        t_obs, throw_at_send, wall, want_answer, prompts = self._pending
+        self._pending = None
+        self._rtt_ms.append((time.time() - wall) * 1000.0)
         self._act_ms.append(reply["action_ms"])
         if want_answer:
             self._ans_ms.append(reply["answer_ms"])
-        self._vla_calls += 1
-
-        act = torch.tensor(reply["actions"], device=self.env.device, dtype=torch.float32)
+        new = torch.tensor(reply["actions"], device=self.env.device, dtype=torch.float32)
+        if new.dim() == 2:
+            new = new.unsqueeze(1)  # a model from before chunks: one step
         from protomotions.envs.control.lerobot_recorder import masked_target_names
 
-        expected = len(masked_target_names(self)) + 3
-        if act.shape[-1] != expected:
+        names = masked_target_names(self) + ["gaze_u", "gaze_v", "gaze_zoom"]
+        if new.shape[-1] != len(names):
             raise RuntimeError(
-                f"[vla] the model answers {act.shape[-1]} numbers, this robot's conditioning "
-                f"plus gaze is {expected}: a model trained on an older recording"
+                f"[vla] the model answers {new.shape[-1]} numbers, this robot's conditioning "
+                f"plus gaze is {len(names)}: a model trained on an older recording"
             )
+        # A reply about a frame from before this throw is about the old
+        # request: stand still until one about the new one comes back.
+        stale = throw_at_send != self._vla_throw
+        if bool(stale.any()):
+            new[stale] = hold_action(names, self.env.robot_config, new.shape[1]).to(new)
+        old_valid = (self._chunk_throw == self._vla_throw) & ~stale
+        self._chunk = blend_chunks(
+            self._chunk, self._chunk_t0, new, t_obs, now, self._frame_dt,
+            self.config.blend_steps, old_valid,
+        )
+        self._chunk_t0 = t_obs
+        self._chunk_throw = self._vla_throw.clone()
+        self._applied = -1
+        self._lag_frames.append(int((now - t_obs) / self._frame_dt + 1e-6))
+        for e, said in enumerate(reply["answers"]):
+            if said is None or bool(stale[e]):
+                continue
+            if said != self._vla_prev[e]:
+                print(f"[vla] dog {e}: {prompts[e]!r} -> {said!r}", flush=True)
+            self._vla_prev[e] = said
+
+    def _execute(self, now: float) -> None:
+        """Apply the chunk's frame for this moment, converted where the dog is now."""
+        if self._chunk is None:
+            return
+        frame = int((now - self._chunk_t0) / self._frame_dt + 1e-6)
+        frame = max(0, min(frame, self._chunk.shape[1] - 1))
+        if frame == self._applied:
+            return
+        self._applied = frame
+        act = self._chunk[:, frame]
         self._apply(act[:, :-3])
-        eye.set_external(act[:, -3:])
+        eye = self.env.control_manager.components.get(self.config.eye_component or "")
+        if eye is not None:
+            eye.set_external(act[:, -3:])
         if os.environ.get("PROTOMOTIONS_VLA_DEBUG"):
             root = self.env.simulator.get_root_state()
             heading = rotations.calc_heading(root.root_rot, True)
@@ -333,7 +460,7 @@ class VlaGoalControl(MaskedMimicGoalControl):
             b = len(self.conditionable_body_ids)
             legs_on = int(sum(x > 0.5 for x in a[9 * b + 2 : 11 * b : 2]))
             print(
-                f"[vla-debug] prompt={prompts[0]!r} prev={self._vla_prev[0]!r} "
+                f"[vla-debug] frame {frame} prev={self._vla_prev[0]!r} "
                 f"turned={math.degrees(float(self._vla_turned[0])):.0f} | trunk x {a[0]:+.2f} y {a[1]:+.2f} "
                 f"z {a[2]:.2f} h {math.degrees(float(self._vla_prev_heading[0])):+.0f} "
                 f"t {a[11 * b]:.2f} legs on {legs_on} gaze {a[-3]:+.2f} {a[-2]:+.2f} {a[-1]:.1f} "
@@ -341,13 +468,6 @@ class VlaGoalControl(MaskedMimicGoalControl):
                 f"truth_answer={int(self._answer[0])} | label {self._debug_label()}",
                 flush=True,
             )
-
-        for e, said in enumerate(reply["answers"]):
-            if said is None:
-                continue
-            if said != self._vla_prev[e]:
-                print(f"[vla] dog {e}: {prompts[e]!r} -> {said!r}", flush=True)
-            self._vla_prev[e] = said
 
     def _debug_label(self) -> str:
         """The demonstrator's conditioning for dog 0, as the VLA debug line shows its own."""
@@ -370,11 +490,15 @@ class VlaGoalControl(MaskedMimicGoalControl):
         if self._vla_ticks % self.config.report_every != 0 or not self._rtt_ms:
             return
         med = lambda xs: sorted(xs)[len(xs) // 2] if xs else float("nan")  # noqa: E731
+        lag = sorted(self._lag_frames)
         print(
             f"[vla] answers agree with the demonstrator {100.0 * self._agree / max(self._judged, 1):.0f}% "
             f"of steps; model {med(self._act_ms):.0f} ms actions, {med(self._ans_ms):.0f} ms answer, "
-            f"{med(self._rtt_ms):.0f} ms round trip",
+            f"{med(self._rtt_ms):.0f} ms round trip; chunks land {med(lag)} frames late "
+            f"(max {lag[-1] if lag else 0}); sim step {med(self._step_ms):.0f} ms median, "
+            f"{max(self._step_ms) if self._step_ms else 0:.0f} ms max",
             flush=True,
         )
         self._agree = self._judged = 0
         self._act_ms, self._ans_ms, self._rtt_ms = [], [], []
+        self._lag_frames, self._step_ms = [], []

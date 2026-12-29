@@ -29,6 +29,10 @@ Three choices the first version taught:
   when it was told.
 * **Lean in the prompt.** Which way to sweep follows the foot loads; without
   them the heading is a coin flip.
+* **Chunks, so the robot never waits.** The head predicts the next second
+  of actions (each in the robot's frame at its own time, as recorded); the
+  driver executes them while the next request is in flight and blends each
+  new chunk into the old (vla_driver).
 * **Actions from a head, not text.** ~150 numbers as generated tokens
   would cost seconds a step. A small MLP on the last prefix token's hidden state
   gives them in the same forward pass that reads the image; only the short
@@ -73,6 +77,10 @@ def parse_args():
     p.add_argument("--lora-r", type=int, default=16)
     p.add_argument("--action-weight", type=float, default=1.0,
                    help="Weight of the action loss against the answer loss.")
+    p.add_argument("--chunk", type=int, default=10,
+                   help="Predict this many actions ahead (frames at the recording rate): the "
+                        "driver runs them while the next request is in flight (real-time "
+                        "chunking), so the sim never waits on the model.")
     p.add_argument("--flat-action-loss", action="store_true",
                    help="Average the action loss over every number equally, instead of "
                         "over its parts (see action_groups).")
@@ -218,6 +226,21 @@ def load_episodes(root: Path, max_episodes=None):
     return episodes
 
 
+def attach_chunks(episodes, size: int) -> None:
+    """Give every frame the next `size` actions of its episode (and which exist).
+
+    Each action stays in the robot's frame at ITS OWN time, as recorded: the
+    driver converts step k with the robot's pose when step k is executed.
+    """
+    for ep in episodes:
+        acts = np.stack([s["action"] for s in ep])
+        n = len(ep)
+        for i, s in enumerate(ep):
+            idx = np.arange(i, i + size)
+            s["chunk"] = acts[np.minimum(idx, n - 1)]
+            s["chunk_valid"] = (idx < n).astype(np.float32)
+
+
 def prefix_text(s, prev=None, prev_heading=None) -> str:
     """The request plus what the dog carries forward itself.
 
@@ -277,16 +300,25 @@ def asked_colour(prompt: str):
 # ---------------------------------------------------------------------------
 
 class ActionHead(nn.Module):
-    """The normalised action vector from one hidden state."""
+    """A chunk of normalised action vectors [B, chunk, D] from one hidden state."""
 
-    def __init__(self, hidden: int, mean, std):
+    def __init__(self, hidden: int, mean, std, chunk: int = 1):
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(hidden, 512), nn.GELU(), nn.Linear(512, len(mean)))
+        self.net = nn.Sequential(nn.Linear(hidden, 512), nn.GELU(), nn.Linear(512, len(mean) * chunk))
         self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
         self.register_buffer("std", torch.as_tensor(std, dtype=torch.float32))
+        self.register_buffer("chunk", torch.tensor(int(chunk)))
+
+    @classmethod
+    def from_state(cls, hidden: int, state: dict):
+        state = dict(state)
+        state.setdefault("chunk", torch.tensor(1))  # a model from before chunks
+        head = cls(hidden, state["mean"], state["std"], int(state["chunk"]))
+        head.load_state_dict(state)
+        return head
 
     def forward(self, h):
-        return self.net(h.float())
+        return self.net(h.float()).view(h.shape[0], int(self.chunk), -1)
 
     def denorm(self, y):
         return y * self.std + self.mean
@@ -399,12 +431,15 @@ def train(model, head, processor, samples, args, device):
         inputs = encode(processor, batch, device, prevs=prevs)
         out = model(**inputs, output_hidden_states=True)
         h = last_prefix_state(out.hidden_states[-1], inputs["token_type_ids"], inputs["attention_mask"])
-        target = torch.as_tensor(np.stack([s["action"] for s in batch]), device=device)
-        err = (head(h) - (target - head.mean) / head.std) ** 2
+        target = torch.as_tensor(np.stack([s["chunk"] for s in batch]), device=device)
+        valid = torch.as_tensor(np.stack([s["chunk_valid"] for s in batch]), device=device)
+        err = (head(h) - (target - head.mean) / head.std) ** 2          # [B, H, D]
+        # Past the episode's end there is nothing to predict: not a label.
+        over = lambda e: (e * valid).sum() / valid.sum().clamp_min(1.0)  # noqa: E731
         if args.flat_action_loss:
-            act_loss = err.mean()
+            act_loss = over(err.mean(-1))
         else:
-            act_loss = torch.stack([err[:, g].mean() for g in groups]).mean()
+            act_loss = torch.stack([over(err[..., g].mean(-1)) for g in groups]).mean()
         loss = out.loss + args.action_weight * act_loss
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -447,7 +482,8 @@ def evaluate(model, head, processor, episodes, args, device):
             t0 = time.time()
             out = model(**inputs, output_hidden_states=True, logits_to_keep=1)
             h = last_prefix_state(out.hidden_states[-1], inputs["token_type_ids"], inputs["attention_mask"])
-            action = head.denorm(head(h))[0].cpu().numpy()
+            chunk = head.denorm(head(h))[0].cpu().numpy()
+            action = chunk[0]
             torch.cuda.synchronize()
             act_times.append(time.time() - t0)
             t0 = time.time()
@@ -459,6 +495,9 @@ def evaluate(model, head, processor, episodes, args, device):
                 "episode": s["episode"], "source": s["source"], "prompt": s["prompt"], "prev": prev,
                 "truth": s["response"], "said": said,
                 "action": action.tolist(), "truth_action": s["action"].tolist(),
+                # The chunk's last step that the episode still covers.
+                "last_action": chunk[int(s["chunk_valid"].sum()) - 1].tolist(),
+                "truth_last": s["chunk"][int(s["chunk_valid"].sum()) - 1].tolist(),
                 "in_view": sorted(colours_in_view(s["image"])),
             })
             prev = said
@@ -542,6 +581,9 @@ def evaluate(model, head, processor, episodes, args, device):
         "hard_no_other_colour_in_view": rate(hard_no),
         "hard_no_count": len(hard_no),
         "action": action_errors(rows),
+        "chunk_last_step": action_errors(
+            {**r, "action": r["last_action"], "truth_action": r["truth_last"]} for r in rows
+        ),
         "poses": summary(r for r in rows if is_pose(r)),
         "balls": summary(r for r in rows if not is_pose(r)),
         "latency_action_s_median": float(np.median(act_times)),
@@ -568,6 +610,7 @@ def main():
         held |= {eps[i][0]["episode"] for i in order[:n_hold]}
         print(f"{root}: {len(eps)} episodes, {n_hold} held out")
         episodes += eps
+    attach_chunks(episodes, args.chunk)
     train_s = [s for ep in episodes for s in ep if s["episode"] not in held]
     test_eps = [ep for ep in episodes if ep[0]["episode"] in held]
     print(f"{len(episodes)} episodes: {len(train_s)} train frames, "
@@ -582,11 +625,10 @@ def main():
 
         model = PeftModel.from_pretrained(model, args.out / "adapter")
         state = torch.load(args.out / "head.pt", map_location=device)
-        head = ActionHead(hidden, state["mean"], state["std"]).to(device)
-        head.load_state_dict(state)
+        head = ActionHead.from_state(hidden, state).to(device)
     else:
         acts = np.stack([s["action"] for s in train_s])
-        head = ActionHead(hidden, acts.mean(0), acts.std(0) + 1e-3).to(device)
+        head = ActionHead(hidden, acts.mean(0), acts.std(0) + 1e-3, args.chunk).to(device)
         model = add_lora(model, args.lora_r)
         train(model, head, processor, train_s, args, device)
         model.save_pretrained(args.out / "adapter")

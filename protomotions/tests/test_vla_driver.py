@@ -64,3 +64,35 @@ def test_masked_targets_round_trip():
     assert torch.allclose(dot, torch.ones_like(dot), atol=1e-5)
     # Orientations it does not ask for come back as the identity.
     assert torch.allclose(rot[~rot_on][:, 3], torch.ones(int((~rot_on).sum())))
+
+
+def test_blend_chunks_skips_the_past_and_fades_from_the_old():
+    from protomotions.envs.control.vla_driver import blend_chunks
+
+    h, d = 10, 2
+    old = torch.zeros(1, h, d)
+    new = torch.ones(1, h, d)
+    # Old chunk asked at t=0; new asked at t=0.3, landing at t=0.5 (frame 2 of it).
+    out = blend_chunks(old, 0.0, new, 0.3, 0.5, 0.1, 4)
+    w = out[0, :, 0]
+    assert torch.allclose(w[:2], torch.ones(2))            # the past: untouched (new)
+    assert w[2].item() == 0.0                              # due now: all old
+    assert torch.allclose(w[3:6], torch.tensor([0.25, 0.5, 0.75]))
+    assert torch.allclose(w[6:], torch.ones(4))            # then all new
+    # An env whose old chunk no longer applies takes the new one straight.
+    out = blend_chunks(old.expand(2, h, d), 0.0, new.expand(2, h, d).clone(), 0.3, 0.5, 0.1, 4,
+                       torch.tensor([True, False]))
+    assert out[1, 2, 0].item() == 1.0 and out[0, 2, 0].item() == 0.0
+    # No old chunk yet: the new one as is.
+    assert torch.equal(blend_chunks(None, 0.0, new, 0.3, 0.5, 0.1, 4), new)
+
+
+def test_hold_action_stands_still():
+    from protomotions.envs.control.vla_driver import hold_action
+
+    names = ["base_link_x", "base_link_y", "base_link_z", "base_link_fwd_x", "base_link_fwd_y",
+             "base_link_fwd_z", "base_link_up_x", "base_link_up_y", "base_link_up_z",
+             "base_link_on", "base_link_rot_on", "seconds", "gaze_u", "gaze_v", "gaze_zoom"]
+    act = hold_action(names, SimpleNamespace(default_root_height=0.3), 3)
+    assert act.shape == (3, len(names))
+    assert act[0, names.index("base_link_x")] == 0 and act[0, names.index("base_link_on")] == 1

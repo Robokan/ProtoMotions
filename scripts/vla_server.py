@@ -55,8 +55,7 @@ def load(args, device):
     model.eval()
     model.config.use_cache = True
     state = torch.load(args.model_dir / "head.pt", map_location=device)
-    head = vla.ActionHead(hidden, state["mean"], state["std"]).to(device)
-    head.load_state_dict(state)
+    head = vla.ActionHead.from_state(hidden, state).to(device)
     head.eval()
     return processor, model, head
 
@@ -84,6 +83,7 @@ def serve_one(request, processor, model, head, device):
     # over a 257k vocabulary are ~6 GB at a batch of 20 and are thrown away.
     out = model(**inputs, output_hidden_states=True, logits_to_keep=1)
     h = vla.last_prefix_state(out.hidden_states[-1], inputs["token_type_ids"], inputs["attention_mask"])
+    # [N, chunk, D]: the next `chunk` actions at the recording rate.
     actions = head.denorm(head(h)).cpu().numpy()
     act_ms = (time.time() - t0) * 1000.0
     answers = [None] * len(samples)
@@ -106,7 +106,8 @@ def main():
     args = parse_args()
     device = "cuda"
     processor, model, head = load(args, device)
-    print(f"[vla-server] {args.model_dir} loaded; listening on {args.host}:{args.port}", flush=True)
+    print(f"[vla-server] {args.model_dir} loaded (chunks of {int(head.chunk)}); "
+          f"listening on {args.host}:{args.port}", flush=True)
     with Listener((args.host, args.port), authkey=AUTHKEY) as listener:
         while True:
             conn = listener.accept()
