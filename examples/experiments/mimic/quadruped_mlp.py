@@ -34,6 +34,18 @@ from protomotions.utils.experiment_configs import ExperimentConfigs
 import argparse
 
 
+def _foot_load_bodies(foot_bodies, args: argparse.Namespace):
+    """The bodies that carry each foot's ground force, in ``foot_bodies`` order.
+
+    The go2's ``*_foot`` bodies are empty frames and its foot colliders belong
+    to the calves (see ``GO2_LOAD_BODIES``), so a sensor on a foot reads zero
+    forever and every labelled stance would count as a mismatch.
+    """
+    if args.robot_name != "go2":
+        return list(foot_bodies)
+    return [name.replace("_foot", "_calf") for name in foot_bodies]
+
+
 def terrain_config(args: argparse.Namespace):
     """Build terrain configuration."""
     return TerrainConfig()
@@ -111,6 +123,8 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
         robot_cfg.common_naming_to_robot_body_names["all_left_foot_bodies"]
         + robot_cfg.common_naming_to_robot_body_names["all_right_foot_bodies"]
     )
+    # The labels sit on the feet; the force may be sensed on another body.
+    load_bodies = _foot_load_bodies(foot_contact_bodies, args)
     reward_components = {
         "action_smoothness": MdpComponent.from_kernel(
             compute_action_smoothness,
@@ -149,11 +163,11 @@ def env_config(robot_cfg: RobotConfig, args: argparse.Namespace) -> EnvConfig:
             compute_terrain_foot_contact_match_rew,
             meta=RewardMeta(weight=-0.1, zero_during_grace_period=True),
             required_keys={
-                "contact_body_index": foot_contact_bodies,
+                "contact_body_index": load_bodies,
                 "contact_partner_index": ["terrain"],
             },
             contact_body_ids=BodySelection.named(*foot_contact_bodies),
-            body_names=foot_contact_bodies,
+            body_names=load_bodies,
         ),
     }
 
@@ -235,8 +249,12 @@ def configure_robot_and_simulator(
     robot_cfg: RobotConfig, simulator_cfg: SimulatorConfig, args: argparse.Namespace
 ):
     """Configure robot to add contact sensors for foot contact tracking."""
+    feet = (
+        robot_cfg.common_naming_to_robot_body_names["all_left_foot_bodies"]
+        + robot_cfg.common_naming_to_robot_body_names["all_right_foot_bodies"]
+    )
     robot_cfg.update_fields(
-        contact_bodies=["all_left_foot_bodies", "all_right_foot_bodies"],
+        contact_bodies=_foot_load_bodies(feet, args),
         contact_partners=["terrain"],
     )
 

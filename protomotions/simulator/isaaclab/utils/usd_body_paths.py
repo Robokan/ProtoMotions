@@ -172,3 +172,17 @@ def resolve_robot_prim_paths(
         records, body_names, default_path=default_path
     )
     return articulation_root, body_paths
+
+
+def has_editable_colliders(usd_path: str) -> bool:
+    """Whether spawn-time ``collision_props`` can reach any collider in the USD.
+
+    USD forbids edits inside an instance, so Isaac Lab skips every collider of
+    a robot whose collision shapes are all instanced and PhysX keeps its own
+    contact and rest offsets for them.
+    """
+    from pxr import Usd, UsdPhysics
+
+    stage = Usd.Stage.Open(usd_path)
+    # The default traversal does not descend into instances.
+    return any(prim.HasAPI(UsdPhysics.CollisionAPI) for prim in stage.Traverse())

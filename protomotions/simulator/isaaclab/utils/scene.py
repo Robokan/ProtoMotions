@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 from pathlib import Path
 from typing import Optional
 from protomotions.components.terrains.terrain import Terrain
@@ -23,6 +24,7 @@ from protomotions.simulator.isaaclab.utils.mjcf_to_usd import (
     physx_variants,
 )
 from protomotions.simulator.isaaclab.utils.usd_body_paths import (
+    has_editable_colliders,
     resolve_robot_prim_paths,
 )
 from protomotions.simulator.isaaclab.config import IsaacLabSimulatorConfig
@@ -44,6 +46,8 @@ class TrimeshTerrainImporterCfg(TerrainImporterCfg):
 _ROBOT_PRIM_ROOT = "/World/envs/env_.*/Robot"
 _NEWTON_BACKENDS = ("newton", "newton_mjwarp")
 
+log = logging.getLogger(__name__)
+
 
 def _resolve_robot_asset_file(robot_config: RobotConfig, file_name: str) -> str:
     """Absolute path of a robot-asset-relative file (prebuilt/variant USDs)."""
@@ -51,6 +55,31 @@ def _resolve_robot_asset_file(robot_config: RobotConfig, file_name: str) -> str:
     if not path.is_absolute():
         path = resolve_asset_root(robot_config.asset.asset_root) / path
     return str(path.resolve())
+
+
+def robot_collision_props(usd_path: str, physx, collision_enabled=None):
+    """Spawn-time collider settings for a robot USD, or None if none can apply.
+
+    The colliders of the prebuilt robots (go2, Atlas) are instanced, so the
+    configured offsets have never reached them: every policy trained on them
+    learned with the offsets PhysX derives from each shape's size. Say so once
+    instead of handing Isaac Lab settings it warns about and drops.
+    """
+    if not has_editable_colliders(usd_path):
+        log.info(
+            "%s: all colliders are instanced; PhysX keeps its own contact/rest "
+            "offsets (configured contact_offset=%s, rest_offset=%s%s not applied).",
+            Path(usd_path).name,
+            physx.contact_offset,
+            physx.rest_offset,
+            "" if collision_enabled is None else f", collision_enabled={collision_enabled}",
+        )
+        return None
+    return sim_utils.CollisionPropertiesCfg(
+        contact_offset=physx.contact_offset,
+        rest_offset=physx.rest_offset,
+        collision_enabled=collision_enabled,
+    )
 
 
 def _onboard_camera_cfg(name, cam, robot_config, body_prim_paths):
@@ -321,9 +350,9 @@ class SceneCfg(InteractiveSceneCfg):
                     solver_position_iteration_count=config.sim.physx.num_position_iterations,
                     solver_velocity_iteration_count=config.sim.physx.num_velocity_iterations,
                 ),
-                collision_props=sim_utils.CollisionPropertiesCfg(
-                    contact_offset=config.sim.physx.contact_offset,
-                    rest_offset=config.sim.physx.rest_offset,
+                collision_props=robot_collision_props(
+                    usd_path,
+                    config.sim.physx,
                     collision_enabled=getattr(
                         robot_config.asset, "collision_enabled", None
                     ),

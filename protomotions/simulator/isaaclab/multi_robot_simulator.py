@@ -60,7 +60,10 @@ from protomotions.simulator.isaaclab.utils.actuator_groups import (
     build_isaaclab_joint_name_map,
     resolve_actuator_specs_for_control_type,
 )
-from protomotions.simulator.isaaclab.utils.scene import SceneCfg
+from protomotions.simulator.isaaclab.utils.scene import (
+    SceneCfg,
+    robot_collision_props,
+)
 
 log = logging.getLogger(__name__)
 
@@ -170,10 +173,7 @@ class MultiRobotSceneCfg(SceneCfg):
                 solver_position_iteration_count=config.sim.physx.num_position_iterations,
                 solver_velocity_iteration_count=config.sim.physx.num_velocity_iterations,
             ),
-            collision_props=sim_utils.CollisionPropertiesCfg(
-                contact_offset=config.sim.physx.contact_offset,
-                rest_offset=config.sim.physx.rest_offset,
-            ),
+            collision_props=robot_collision_props(usd_path, config.sim.physx),
             visual_material=None,
         )
         default_joint_pos = (
