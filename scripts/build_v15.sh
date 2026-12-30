@@ -4,7 +4,7 @@
 set -u
 cd /home/bizon/sparkpack/ProtoMotions
 LOG=results/atlas_v15_build.log
-PY=/home/bizon/sparkpack/.venv-isaacsim5/bin/python
+source scripts/isaaclab_env.sh  # sets PY
 say() { echo "$(date '+%F %T'): $*" >> "$LOG"; }
 say "tiered rebuild starting (base: atlas_v12, natural)"
 rm -rf data/motions/atlas_v15

@@ -26,10 +26,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
-# Activate the IsaacLab uv env
-source "$REPO/../.venv-isaacsim5/bin/activate"
+source "$REPO/scripts/isaaclab_env.sh"
 
-export OMNI_KIT_ACCEPT_EULA=YES
 # Reduce CUDA fragmentation (the distillation rollout + optimize alloc pattern).
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 [ -n "${GPU:-}" ] && export CUDA_VISIBLE_DEVICES="$GPU"

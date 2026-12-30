@@ -16,10 +16,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
-# Activate the IsaacLab uv env
-source "$REPO/../.venv-isaacsim5/bin/activate"
+source "$REPO/scripts/isaaclab_env.sh"
 
-export OMNI_KIT_ACCEPT_EULA=YES
 export DISPLAY="${DISPLAY:-:1}"
 export XAUTHORITY="${XAUTHORITY:-/run/user/1000/gdm/Xauthority}"
 [ -n "${GPU:-}" ] && export CUDA_VISIBLE_DEVICES="$GPU"

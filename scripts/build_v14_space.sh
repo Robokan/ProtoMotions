@@ -5,7 +5,7 @@
 set -u
 cd /home/bizon/sparkpack/ProtoMotions
 LOG=results/atlas_v14_build.log
-PY=/home/bizon/sparkpack/.venv-isaacsim5/bin/python
+source scripts/isaaclab_env.sh  # sets PY
 say() { echo "$(date '+%F %T'): $*" >> "$LOG"; }
 rm -rf data/motions/atlas_v14
 $PY data/scripts/optimize_leg_trajectories.py --robot atlas --mode legs \

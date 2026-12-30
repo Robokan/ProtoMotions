@@ -26,7 +26,7 @@
 set -u
 cd /home/bizon/sparkpack/ProtoMotions
 LOG=results/atlas_v11_refix.log
-PY=/home/bizon/sparkpack/.venv-isaacsim5/bin/python
+source scripts/isaaclab_env.sh  # sets PY
 SRC=data/motions/atlas_v11_pre_footfix
 DST=data/motions/atlas_v11
 CORPUS=data/atlas_pretrain_corpus_v11.pt

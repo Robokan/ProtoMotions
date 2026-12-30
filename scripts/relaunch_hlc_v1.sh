@@ -4,6 +4,7 @@
 # Safe to re-run: refuses if the league is already up.
 set -u
 cd /home/bizon/sparkpack/ProtoMotions
+source scripts/isaaclab_env.sh  # sets PY
 
 if pgrep -f "experiment-name atlas_ase_battle_hlc_v[1]" > /dev/null; then
     echo "$(date): league already running — not launching again" \
@@ -15,7 +16,7 @@ echo "$(date): launching league resume" \
     >> results/atlas_ase_battle_hlc_v1_scheduler.log
 
 PYTHONUNBUFFERED=1 OMNI_KIT_ACCEPT_EULA=YES CUDA_VISIBLE_DEVICES=0 \
-setsid /home/bizon/sparkpack/.venv-isaacsim5/bin/python protomotions/train_agent.py \
+setsid $PY protomotions/train_agent.py \
   --robot-name atlas --simulator isaaclab --headless \
   --motion-file data/atlas_pretrain_corpus_v6.pt \
   --experiment-path examples/experiments/ase/battle_league_ase_hlc.py \

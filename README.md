@@ -127,7 +127,7 @@ scripts/run_anymal_tracker.sh --full-eval                          # extra args 
 ```
 
 Notes:
-- The IsaacLab launchers activate `../.venv-isaacsim5`; the dog (Newton) launchers activate `../.venv-protomotions-newton`. Adjust if your envs live elsewhere.
+- The IsaacLab launchers activate `../.venv-isaacsim62` (Isaac Sim 6.2 / IsaacLab 3.0.0; set `VENV=/path/to/venv` to use another); the dog (Newton) launchers activate `../.venv-protomotions-newton`. Adjust if your envs live elsewhere.
 - `train_anymal_masked_mimic.sh` **distills a trained tracker** — train `scripts/train_anymal_tracker.sh` first, then point `EXPERT=results/anymal_flat_v1/last.ckpt` at it. It is heavier per env (transformer student + frozen expert): 4096 envs fits a 24 GB card.
 - The dog is a sim-only skeletal model (no deployable variant); for a sim2real-deployable Go2/ANYmal tracker see the BeyondMimic config below.
 

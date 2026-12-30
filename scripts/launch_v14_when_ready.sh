@@ -6,7 +6,7 @@
 set -u
 cd /home/bizon/sparkpack/ProtoMotions
 LOG=results/atlas_v14_launch.log
-PY=/home/bizon/sparkpack/.venv-isaacsim5/bin/python
+source scripts/isaaclab_env.sh  # sets PY
 say() { echo "$(date '+%F %T'): $*" >> "$LOG"; }
 
 say "waiting for V14 DONE"

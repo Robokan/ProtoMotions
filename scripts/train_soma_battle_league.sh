@@ -42,7 +42,7 @@ fi
 
 ROLE_ARGS=(--league-role "$ROLE")
 if [ "$ROLE" = "main_exploiter" ]; then
-    : "${OPP_DIR:?main_exploiter requires OPP_DIR (the main run's league dir)}"
+    : "${OPP_DIR:?main_exploiter requires OPP_DIR (the league dir of the main run)}"
     ROLE_ARGS+=(--league-opponent-dir "$OPP_DIR" --peft-sampling-mode nucleus)
 fi
 

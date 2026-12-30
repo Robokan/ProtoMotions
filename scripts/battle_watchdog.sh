@@ -16,10 +16,9 @@
 REPO=~/sparkpack/ProtoMotions
 RUN=atlas_ase_battle_hlc_v4
 LOG=$REPO/results/battle_watchdog.log
-PY5=~/sparkpack/.venv-isaacsim5/bin/python
-PY6=~/sparkpack/.venv-isaacsim6/bin/python
 
 cd "$REPO" || exit 1
+source scripts/isaaclab_env.sh  # sets PY
 echo "$(date '+%F %T') watchdog started (pid $$)" >> "$LOG"
 
 LAST_REPORT=0
@@ -30,7 +29,7 @@ while true; do
         tail -3 "results/$RUN.log" | tr '\r' '\n' | tail -2 >> "$LOG"
         PYTHONUNBUFFERED=1 OMNI_KIT_ACCEPT_EULA=YES CUDA_VISIBLE_DEVICES=0 \
         PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True setsid nohup \
-        "$PY5" protomotions/train_agent.py \
+        "$PY" protomotions/train_agent.py \
             --robot-name atlas --simulator isaaclab --headless \
             --motion-file data/atlas_pretrain_corpus_v17.pt \
             --experiment-path examples/experiments/ase/battle_league_ase_hlc.py \
@@ -47,7 +46,7 @@ while true; do
         LAST_REPORT=$NOW
         {
             echo "===== $(date '+%F %T') ====="
-            "$PY6" scripts/check_battle_progress.py --run "$RUN" 2>/dev/null | tail -14
+            "$PY" scripts/check_battle_progress.py --run "$RUN" 2>/dev/null | tail -14
         } >> "$LOG"
     fi
 

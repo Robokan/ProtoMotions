@@ -8,7 +8,7 @@
 set -u
 cd /home/bizon/sparkpack/ProtoMotions
 LOG=results/atlas_v13_build.log
-PY=/home/bizon/sparkpack/.venv-isaacsim5/bin/python
+source scripts/isaaclab_env.sh  # sets PY
 SRC=/tmp/claude-1000/-home-bizon-sparkpack/2869939e-7c3b-46e1-998b-1fb4b17b134c/scratchpad/arm1test/npz
 W=/tmp/claude-1000/-home-bizon-sparkpack/2869939e-7c3b-46e1-998b-1fb4b17b134c/scratchpad/v13tail
 say() { echo "$(date '+%F %T'): $*" >> "$LOG"; }

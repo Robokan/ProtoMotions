@@ -15,7 +15,7 @@ cd /home/bizon/sparkpack/ProtoMotions
 LOG=results/atlas_ase_pretrain_v11_launcher.log
 CLIPS=data/motions/atlas_v11
 CORPUS=data/atlas_pretrain_corpus_v11.pt
-PY=/home/bizon/sparkpack/.venv-isaacsim5/bin/python
+source scripts/isaaclab_env.sh  # sets PY
 
 say() { echo "$(date '+%F %T'): $*" >> "$LOG"; }
 

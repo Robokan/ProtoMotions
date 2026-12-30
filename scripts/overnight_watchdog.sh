@@ -4,7 +4,7 @@
 # Emits one line per event (consumed by the session monitor).
 cd /home/bizon/sparkpack/ProtoMotions
 
-PY=/home/bizon/sparkpack/.venv-isaacsim5/bin/python
+source scripts/isaaclab_env.sh  # sets PY
 declare -A restarts
 
 launch_league() {

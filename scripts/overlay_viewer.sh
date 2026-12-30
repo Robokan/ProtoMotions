@@ -3,7 +3,7 @@
 # from the repo root with the right env — immune to shell cwd drift.
 set -e
 cd /home/bizon/sparkpack/ProtoMotions
-source /home/bizon/sparkpack/.venv-isaacsim5/bin/activate
+source scripts/isaaclab_env.sh
 export OMNI_KIT_ACCEPT_EULA=YES PYTHONUNBUFFERED=1
 export DISPLAY=${DISPLAY:-:1} XAUTHORITY=${XAUTHORITY:-/home/bizon/.Xauthority}
 exec python examples/motion_libs_visualizer.py \
