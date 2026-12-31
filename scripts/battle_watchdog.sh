@@ -14,7 +14,7 @@
 # NEVER inside a systemd-run unit (cgroup reaping kills the children).
 
 REPO=~/sparkpack/ProtoMotions
-RUN=atlas_ase_battle_hlc_v4
+RUN=atlas_ase_battle_hlc_v4_ported
 LOG=$REPO/results/battle_watchdog.log
 
 cd "$REPO" || exit 1
@@ -33,7 +33,7 @@ while true; do
             --robot-name atlas --simulator isaaclab --headless \
             --motion-file data/atlas_pretrain_corpus_v17.pt \
             --experiment-path examples/experiments/ase/battle_league_ase_hlc.py \
-            --llc-checkpoint results/atlas_v17_physx/last.ckpt \
+            --llc-checkpoint results/atlas_v17_physx_ported/last.ckpt \
             --num-envs 8192 --batch-size 16384 \
             --training-max-steps 10000000000000 \
             --experiment-name "$RUN" >> "results/$RUN.log" 2>&1 &
