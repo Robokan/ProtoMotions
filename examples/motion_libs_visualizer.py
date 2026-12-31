@@ -1588,9 +1588,7 @@ def main():
         # Isaac Lab 3: the Kit viewport is opt-in. Without this the sim
         # runs but no window opens (NVlabs/ProtoMotions#250 / a6df301).
         # Lab 2 has no visualizer CLI; skip there so Sim 5 still works.
-        if not args.headless and hasattr(
-            AppLauncher, "sync_visualizer_cli_settings_to_carb"
-        ):
+        if not args.headless:
             app_launcher_flags["visualizer"] = ["kit"]
         app_launcher = AppLauncher(app_launcher_flags)
         simulation_app = app_launcher.app
