@@ -354,6 +354,7 @@ def convert_mjcf_to_usd(
                 # new steps (e.g. contact-report baking) without reconverting.
                 if Path(completed_path).is_file():
                     sanitize_converted_mjcf_usd(completed_path)
+                    restore_physx_joint_drives(completed_path)
                 cache_store[key] = completed_path
                 return completed_path
 
@@ -380,6 +381,7 @@ def convert_mjcf_to_usd(
         if Path(usd_path).is_file():
             sanitize_converted_mjcf_usd(usd_path)
             restore_physx_joint_dynamics(usd_path)
+            restore_physx_joint_drives(usd_path)
             bind_mjcf_diffuse_textures(usd_path, cfg_kwargs["asset_path"])
         cache_store[key] = usd_path
         if Path(usd_path).is_file():
@@ -435,6 +437,61 @@ def restore_physx_joint_dynamics(usd_path: str) -> int:
     if filled:
         stage.GetRootLayer().Save()
     return filled
+
+
+def restore_physx_joint_drives(usd_path: str) -> int:
+    """Give every moving PhysX joint axis a drive where the importer left none.
+
+    Isaac Sim 6.x's importer creates no ``UsdPhysics.DriveAPI`` for actuators
+    whose gain or bias type it does not translate. PhysX then has no motor on
+    that axis: Isaac Lab's gains are accepted and read back, but no torque is
+    ever applied and the robot goes limp. The drives are authored with zero
+    gains, as 5.x's importer did; the actuator config sets the real ones at
+    startup. Existing drives are untouched. Returns how many were added.
+    """
+    from pxr import Tf, Usd, UsdPhysics
+
+    try:
+        stage = Usd.Stage.Open(usd_path)
+    except Tf.ErrorException:
+        return 0  # not a USD layer; sanitize_converted_mjcf_usd reported it
+    root = stage.GetDefaultPrim() if stage else None
+    if not root:
+        return 0
+    physics = root.GetVariantSets().GetVariantSet("Physics")
+    if "physx" in physics.GetVariantNames():
+        # Selected in the session layer only: the file keeps its own default.
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            physics.SetVariantSelection("physx")
+    added = 0
+    for prim in list(stage.Traverse()):
+        if prim.IsA(UsdPhysics.RevoluteJoint):
+            axes = ["angular"]
+        elif prim.IsA(UsdPhysics.PrismaticJoint):
+            axes = ["linear"]
+        elif prim.GetTypeName() == "PhysicsJoint":
+            # A D6: a limit with low > high locks its axis.
+            axes = []
+            for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ"):
+                if not prim.HasAPI(UsdPhysics.LimitAPI, axis):
+                    continue
+                limit = UsdPhysics.LimitAPI(prim, axis)
+                low, high = limit.GetLowAttr().Get(), limit.GetHighAttr().Get()
+                if low is None or high is None or low <= high:
+                    axes.append(axis)
+        else:
+            continue
+        for axis in axes:
+            if prim.HasAPI(UsdPhysics.DriveAPI, axis):
+                continue
+            drive = UsdPhysics.DriveAPI.Apply(prim, axis)
+            drive.CreateTypeAttr().Set(UsdPhysics.Tokens.force)
+            drive.CreateStiffnessAttr().Set(0.0)
+            drive.CreateDampingAttr().Set(0.0)
+            added += 1
+    if added:
+        stage.GetRootLayer().Save()
+    return added
 
 
 def physx_variants(usd_path: str) -> Optional[Dict[str, str]]:
