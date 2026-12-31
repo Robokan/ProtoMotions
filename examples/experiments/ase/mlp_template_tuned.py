@@ -109,25 +109,48 @@ def additional_experiment_arguments(parser):
         "--sim-dr-action-noise", type=float, default=0.02,
         help="Half-range (radians) of the per-env constant PD-target offset "
              "when --sim-dr is on. 0.02 rad ~= 1.1 deg per joint.")
+    parser.add_argument(
+        "--push-velocity", type=float, default=0.0,
+        help="Shove the robot: every 4-8 s add a random horizontal velocity of "
+             "up to this much per axis (m/s). 0 = off.")
+    parser.add_argument(
+        "--payload-body", type=str, default="Chest",
+        help="Body whose mass --payload-mass-range varies.")
+    parser.add_argument(
+        "--payload-mass-range", type=float, nargs=2, default=None,
+        metavar=("MIN_KG", "MAX_KG"),
+        help="Give --payload-body a different absolute mass in every env.")
 
 
 def configure_robot_and_simulator(robot_cfg, simulator_cfg, args: argparse.Namespace):
-    if not getattr(args, "sim_dr", False):
-        return
     from protomotions.simulator.base_simulator.config import (
-        DomainRandomizationConfig,
         ActionNoiseDomainRandomizationConfig,
+        BodyMassDomainRandomizationConfig,
+        DomainRandomizationConfig,
         FrictionDomainRandomizationConfig,
+        PushDomainRandomizationConfig,
     )
-    a = float(getattr(args, "sim_dr_action_noise", 0.02))
-    simulator_cfg.domain_randomization = DomainRandomizationConfig(
-        action_noise=ActionNoiseDomainRandomizationConfig(
+
+    parts = {}
+    if getattr(args, "sim_dr", False):
+        a = float(getattr(args, "sim_dr_action_noise", 0.02))
+        parts["action_noise"] = ActionNoiseDomainRandomizationConfig(
             action_noise_range=(-a, a),
             dof_names=[".*"],
-        ),
-        friction=FrictionDomainRandomizationConfig(
-            # Feet are the contact interface; engine transfer lives or dies
-            # on ground contact. Ranges are the repo defaults (0.5-1.5 mu).
-            body_names=["Foot_.*"],
-        ),
-    )
+        )
+        # Feet are the contact interface; engine transfer lives or dies
+        # on ground contact. Ranges are the repo defaults (0.5-1.5 mu).
+        parts["friction"] = FrictionDomainRandomizationConfig(body_names=["Foot_.*"])
+    push = float(getattr(args, "push_velocity", 0.0) or 0.0)
+    if push > 0:
+        parts["push"] = PushDomainRandomizationConfig(
+            push_interval_range=(4.0, 8.0),
+            max_linear_velocity=(push, push, 0.0),
+        )
+    mass = getattr(args, "payload_mass_range", None)
+    if mass:
+        parts["body_mass"] = BodyMassDomainRandomizationConfig(
+            mass_range=tuple(mass), log_uniform=False, body_names=[args.payload_body]
+        )
+    if parts:
+        simulator_cfg.domain_randomization = DomainRandomizationConfig(**parts)

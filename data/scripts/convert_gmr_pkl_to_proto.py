@@ -144,6 +144,14 @@ def clamp_dof_velocities(dof, limits, fps, scale):
     return 0.5 * (fwd + bwd)
 
 
+def is_grounded(path):
+    """True for clips whose feet GMR already placed on the floor."""
+    if str(path).endswith(".npz"):
+        with np.load(path, allow_pickle=False) as z:
+            return "grounded" in z.files and bool(z["grounded"])
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--input-dir", type=Path, required=True)
@@ -223,8 +231,11 @@ def main():
             # ~2-3cm under ground.
             # Sole-plane offsets measured on the 1.68 m asset; the asset
             # was rescaled x0.9048 to the real 1.52 m Atlas (2026-08-01).
-            motion.fix_height_per_frame(height_offset=0.0507)
-            motion.fix_height(height_offset=0.0688)
+            # Clips GMR already put on the floor are left alone: shifting the
+            # body per frame sinks flat feet 1.9 cm and shakes it vertically.
+            if not is_grounded(f):
+                motion.fix_height_per_frame(height_offset=0.0507)
+                motion.fix_height(height_offset=0.0688)
             from contact_detection import compute_contact_labels_from_pos_and_vel
             motion.rigid_body_contacts = compute_contact_labels_from_pos_and_vel(
                 motion.rigid_body_pos, motion.rigid_body_vel
