@@ -10,17 +10,20 @@ Read this first; older sections below describe earlier corpora.
   (13.5 walking, 2.2 standing). Recipe: `data/atlas_v19_walk_recipe.yaml`.
 - **The packaged clips, `data/atlas_v19_walk.pt` (57 MB), may not be in git.** If the
   file is missing, ask the owner for it; the recipe alone cannot rebuild it.
-- **Train** (ASE from scratch, no get-up, light pushes, chest mass 19-30 kg):
+- **Train** (ASE from scratch with get-ups, settings copied from `atlas_v17_physx`):
   `GPU=<n> scripts/launch_atlas_walk.sh <name>`; `RESUME=1` continues a run. A run
-  named `atlas_v19_walk` is already training on the 4090 machine.
+  named `atlas_v19_walk_getup` is training on the 4090 machine since 2027-01-01. The
+  earlier `atlas_v19_walk` (pushes, chest payload, no get-up, newer learning defaults)
+  was stopped at epoch ~21,000 with its style reward flat at 0.08; v17 had 0.19 there.
+  Don't add pushes or payload unless Eric asks.
 - **How v19 was made:** GMR_Grab (`master`) `scripts/retarget_smooth.py` ->
   `data/scripts/convert_gmr_pkl_to_proto.py` -> `clear_arm_overlap.py` ->
   `check_self_collisions_isaac.py` -> `finish_atlas_walk.py`. Pull GMR_Grab too before
   converting Atlas clips: its foot offsets were wrong before 2026-12-31.
 - **Mocap:** 24 of the source clips came from BVH; 78 were re-solved from finished clips
   because their BVH files are no longer on the 4090 machine.
-- **Known gap:** self-collision is off in training, so the robot can still pass its
-  limbs through each other even though the clips never do.
+- **Self-collision** is off in the Atlas robot config; the launch script turns it on, as
+  v17 had it.
 - **Isaac Sim 6.2 / Isaac Lab 3.0.0:** MJCF conversion had dropped the motor drives
   (robots went limp); fixed in `mjcf_to_usd.py`. The motion visualizer opens a window
   again, but only on the GPU the monitor is plugged into.

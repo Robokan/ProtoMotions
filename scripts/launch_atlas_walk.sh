@@ -3,9 +3,13 @@
 # grounded feet and no self-overlap in Isaac Sim (GMR's retarget_smooth.py, then
 # convert_gmr_pkl_to_proto.py, clear_arm_overlap.py, finish_atlas_walk.py).
 #
-# No get-up: episodes never start fallen, and tipping past 60 degrees ends the
-# episode (the clips stay under 40). The robot is shoved and its chest weight
-# varies, so it learns to recover its balance.
+# Training setup copied from atlas_v17_physx, the from-scratch run that worked:
+# - Get-up: 10% of episodes start from a settled fallen pose, with 90 steps in
+#   which nothing can end the episode. No tip-over limit.
+# - gamma 0.95, style reward weight 1.0, entropy 0.01, self-collision on. The
+#   current defaults are 0.99, 0.5, 0.005 and off.
+# - Varied foot grip and slight motor noise; no pushes, no added weight.
+# Unlike v17, its four get-up clips are left out: their limbs overlap by up to 12 cm.
 #
 #   [GPU=1] scripts/launch_atlas_walk.sh [experiment-name] [extra train_agent args...]
 #
@@ -13,7 +17,7 @@
 # Runs in the background until stopped; log in results/<name>.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-NAME=${1:-atlas_v19_walk}; shift || true
+NAME=${1:-atlas_v19_walk_getup}; shift || true
 CORPUS=${CORPUS:-data/atlas_v19_walk.pt}
 [ -f "$CORPUS" ] || { echo "missing $CORPUS"; exit 1; }
 if [ -e "results/$NAME" ] && [ -z "${RESUME:-}" ]; then
@@ -32,8 +36,11 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True setsid nohup python protomotion
   --num-envs "${NUM_ENVS:-4096}" --batch-size "${BATCH:-8192}" \
   --training-max-steps "${MAX_STEPS:-10000000000000}" \
   --experiment-name "$NAME" \
-  --sim-dr --push-velocity 0.5 --payload-body Chest --payload-mass-range 19 30 \
+  --sim-dr \
   --disc-term-threshold 0.02 --disc-term-decay-epochs 500 \
-  --roll-term-deg 60 "$@" \
+  "$@" \
+  --overrides env.fall_init_prob=0.1 env.recovery_steps=90 agent.gamma=0.95 \
+  agent.entropy_coef=0.01 agent.amp_parameters.discriminator_reward_w=1.0 \
+  robot.asset.self_collisions=True \
   >> "results/$NAME.log" 2>&1 < /dev/null &
 echo "started pid $! on GPU $GPU, log results/$NAME.log"
