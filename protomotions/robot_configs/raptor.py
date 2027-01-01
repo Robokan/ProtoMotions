@@ -160,6 +160,11 @@ class RaptorRobotConfig(RobotConfig):
     control: ControlConfig = field(
         default_factory=lambda: ControlConfig(
             control_type=ControlType.BUILT_IN_PD,
+            # Every body is a <Body>_x/_y/_z hinge stack, which Isaac Lab turns
+            # into one rotvec-parametrized D6. Without the conversion the
+            # simulated pose differs from the clip (up to 0.41 m on the
+            # utahraptor); with it the two agree exactly.
+            hinge_triplet_rotvec_adapter=True,
             override_control_info=dict(CONTROL_OVERRIDES),
         )
     )
