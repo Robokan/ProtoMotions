@@ -35,6 +35,7 @@ from protomotions.simulator.isaaclab.utils.actuator_groups import (
 from protomotions.simulator.isaaclab.config import (
     IsaacLabSimulatorConfig,
     ProtoMotionsIsaacLabMarkers,
+    physx_max_partitions,
 )
 from protomotions.simulator.isaaclab.utils.collision_baking import (
     ensure_baked_collision_usd,
@@ -254,6 +255,17 @@ class IsaacLabSimulator(Simulator):
                 gpu_found_lost_aggregate_pairs_capacity=self.config.sim.physx.gpu_found_lost_aggregate_pairs_capacity,
                 gpu_max_rigid_patch_count=self.config.sim.physx.gpu_max_rigid_patch_count,
                 gpu_collision_stack_size=self.config.sim.physx.gpu_collision_stack_size,
+                gpu_max_num_partitions=physx_max_partitions(
+                    max(
+                        cfg.kinematic_info.num_bodies
+                        # A battle's second robot, when there is one.
+                        for cfg in (
+                            self.robot_config,
+                            getattr(self, "opp_robot_config", None),
+                        )
+                        if cfg is not None
+                    )
+                ),
             )
             log.info("Isaac Lab physics backend: PhysX")
         # Lab 3 Kit viewport needs an explicit visualizer + camera. Without

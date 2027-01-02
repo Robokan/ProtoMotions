@@ -68,6 +68,11 @@ from protomotions.components.motion_lib import MotionFileSwitchMode
 log = logging.getLogger(__name__)
 
 
+def stagger_episode_clocks(progress_buf: Tensor, max_episode_length: int) -> None:
+    """Move each env to a random step of its episode, so time-outs spread out."""
+    progress_buf[:] = torch.randint_like(progress_buf, max(int(max_episode_length), 1))
+
+
 class BaseAgent:
     """Base class for reinforcement learning agents.
 
@@ -786,6 +791,10 @@ class BaseAgent:
         if need_initial_ckpt:
             self.save(checkpoint_name="last.ckpt")
 
+        # A resumed policy rarely falls, so episodes that all start now would all
+        # time out together, every max_episode_length steps from then on.
+        stagger_episodes = self.current_epoch > 0
+
         while self.current_epoch < self.max_epochs:
             self.epoch_start_time = time.time()
 
@@ -800,6 +809,11 @@ class BaseAgent:
                 ):
                     # Reset returns observations directly
                     obs, _ = self.env.reset(done_indices)
+                    if stagger_episodes:
+                        stagger_episode_clocks(
+                            self.env.progress_buf, self.env.max_episode_length
+                        )
+                        stagger_episodes = False
                     self.pre_collect_step(step)
                     obs = self.add_agent_info_to_obs(obs)
                     obs_td = self.obs_dict_to_tensordict(obs)

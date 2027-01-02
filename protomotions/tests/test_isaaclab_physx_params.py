@@ -8,9 +8,11 @@ import pickle
 from dataclasses import fields
 from pathlib import Path
 
+from protomotions.robot_configs.factory import robot_config
 from protomotions.simulator.isaaclab.config import (
     IsaacLabPhysXParams,
     IsaacLabSimulatorConfig,
+    physx_max_partitions,
 )
 from protomotions.utils.config_utils import apply_overrides
 from protomotions.utils.experiment_configs import ExperimentConfigs
@@ -66,3 +68,13 @@ def test_collision_stack_can_be_overridden():
     )
 
     assert config.sim.physx.gpu_collision_stack_size == 2**30
+
+
+def test_robots_over_64_links_use_one_solver_partition():
+    # The raptors have 68 links; PhysX corrupts such robots with more partitions.
+    for name, partitions in (("raptor", 1), ("utahraptor", 1), ("g1", 8)):
+        links = robot_config(name).kinematic_info.num_bodies
+        assert physx_max_partitions(links) == partitions, name
+    assert physx_max_partitions(64) == 8
+    assert physx_max_partitions(65) == 1
+    assert "gpu_max_num_partitions" in _physx_cfg_keywords()

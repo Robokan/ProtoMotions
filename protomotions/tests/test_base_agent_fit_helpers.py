@@ -470,3 +470,12 @@ def test_fit_writes_initial_checkpoint_only_when_last_ckpt_absent(monkeypatch, t
     (resumed_dir / "last.ckpt").write_bytes(b"x")
     resumed = _run(resumed_dir)
     assert _first(resumed, save_last) > _first(resumed, optimize)
+
+
+def test_stagger_episode_clocks_spreads_envs_over_the_episode_in_place():
+    clocks = torch.zeros(4096, dtype=torch.long)
+    alias = clocks
+    base_agent_module.stagger_episode_clocks(clocks, 300)
+    assert alias is clocks and clocks.min() >= 0 and clocks.max() < 300
+    # About 1 in 300 times out per step, rather than all of them at once.
+    assert torch.bincount(clocks, minlength=300).max() < 50

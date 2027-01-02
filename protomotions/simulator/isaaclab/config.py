@@ -10,6 +10,20 @@ from protomotions.simulator.isaacgym.config import IsaacGymPhysXParams
 import torch
 
 
+# PhysX tracks each robot's links in 64-bit words.
+PHYSX_LINKS_PER_WORD = 64
+
+
+def physx_max_partitions(num_links: int) -> int:
+    """GPU solver partitions that are safe for robots with this many links.
+
+    With more than 64 links and more than one partition, the PhysX in Isaac Sim
+    6.2 (omni.physx 110.4.4) lets environments 32 apart overwrite each other's
+    solver data, and joint speeds can blow up (isaac-sim/IsaacLab#8121).
+    """
+    return 1 if num_links > PHYSX_LINKS_PER_WORD else 8
+
+
 @dataclass
 class ProtoMotionsIsaacLabMarkers:
     """Configuration for a single marker instance."""
