@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Atlas ASE from scratch on walking and standing only: 118 clips with flat,
-# grounded feet and no self-overlap in Isaac Sim (GMR's retarget_smooth.py, then
-# convert_gmr_pkl_to_proto.py, clear_arm_overlap.py, finish_atlas_walk.py).
+# Atlas ASE from scratch on walking, standing and getting up, all with flat,
+# grounded feet and no self-overlap in Isaac Sim: 118 walking and standing clips
+# (GMR's retarget_smooth.py, then convert_gmr_pkl_to_proto.py, clear_arm_overlap.py,
+# finish_atlas_walk.py) and 50 get-ups (clear_getup_overlap.py) at 4.3% of samples,
+# the share get-ups had in v17.
 #
 # Training setup copied from atlas_v17_physx, the from-scratch run that worked:
 # - Get-up: 10% of episodes start from a settled fallen pose, with 90 steps in
@@ -9,7 +11,6 @@
 # - gamma 0.95, style reward weight 1.0, entropy 0.01, self-collision on. The
 #   current defaults are 0.99, 0.5, 0.005 and off.
 # - Varied foot grip and slight motor noise; no pushes, no added weight.
-# Unlike v17, its four get-up clips are left out: their limbs overlap by up to 12 cm.
 #
 #   [GPU=1] scripts/launch_atlas_walk.sh [experiment-name] [extra train_agent args...]
 #
@@ -17,8 +18,8 @@
 # Runs in the background until stopped; log in results/<name>.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-NAME=${1:-atlas_v19_walk_getup}; shift || true
-CORPUS=${CORPUS:-data/atlas_v19_walk.pt}
+NAME=${1:-atlas_v20_walk_getup}; shift || true
+CORPUS=${CORPUS:-data/atlas_v20_walk_getup.pt}
 [ -f "$CORPUS" ] || { echo "missing $CORPUS"; exit 1; }
 if [ -e "results/$NAME" ] && [ -z "${RESUME:-}" ]; then
   echo "results/$NAME exists; pick another name, or RESUME=1 to continue it"; exit 1

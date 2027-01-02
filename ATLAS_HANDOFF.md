@@ -1,18 +1,23 @@
 # Atlas GPC Pipeline — Handoff Notes
 
-## Newest state (2026-12-31): walking corpus v19
+## Newest state (2027-01-01): corpus v20, walking plus get-ups
 
 Read this first; older sections below describe earlier corpora.
 
-- **Use v19, not v18 or older.** In older clips planted feet are tipped toe-down
+- **Train on v20:** the 118 v19 clips below plus 50 fixed get-ups (25 and their
+  mirrors), 168 clips, 21.6 min. Get-ups are 4.3% of samples, as in v17. Recipe:
+  `data/atlas_v20_walk_getup_recipe.yaml`. The get-ups were fixed with
+  `data/scripts/clear_getup_overlap.py` (no self-overlap in Isaac Sim, planted feet
+  flat); don't use the older get-up clips, whose limbs overlap by up to 12 cm.
+- **For the walking clips use v19, not v18 or older.** In older clips planted feet are tipped toe-down
   (right ~13 deg, left ~3), the left foot hovers, and the legs shake. v19 has flat
   feet on the floor and no self-overlap in Isaac Sim: 118 clips, 15.6 min
   (13.5 walking, 2.2 standing). Recipe: `data/atlas_v19_walk_recipe.yaml`.
-- **The packaged clips, `data/atlas_v19_walk.pt` (57 MB), may not be in git.** If the
-  file is missing, ask the owner for it; the recipe alone cannot rebuild it.
+- **The packaged clips, `data/atlas_v20_walk_getup.pt` and `data/atlas_v19_walk.pt`, are
+  not in git.** Ask the owner for them; the recipes alone cannot rebuild them.
 - **Train** (ASE from scratch with get-ups, settings copied from `atlas_v17_physx`):
   `GPU=<n> scripts/launch_atlas_walk.sh <name>`; `RESUME=1` continues a run. A run
-  named `atlas_v19_walk_getup` is training on the 4090 machine since 2027-01-01. The
+  named `atlas_v20_walk_getup` is training on the 4090 machine since 2027-01-01. The
   earlier `atlas_v19_walk` (pushes, chest payload, no get-up, newer learning defaults)
   was stopped at epoch ~21,000 with its style reward flat at 0.08; v17 had 0.19 there.
   Don't add pushes or payload unless Eric asks.
